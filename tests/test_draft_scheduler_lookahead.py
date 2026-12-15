@@ -9,14 +9,17 @@ from vllm import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
 )
 from vllm.v1.request import Request
 
-from tests.stub_runner import make_stub_runner
+from tests.stub_runner import adopt_draft_group, make_stub_runner
 from tests.test_draft_model_proposer import (
     BLOCK_SIZE,
     _context,
@@ -36,14 +39,18 @@ def _manager(*, num_blocks=16, max_model_len=128, caching=False):
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["layers.0.self_attn", "draft_layers.0.self_attn"],
-                kv_cache_spec=FullAttentionSpec(
-                    block_size=BLOCK_SIZE,
-                    num_kv_heads=1,
-                    head_size=64,
-                    dtype=torch.bfloat16,
-                ),
+            KVCacheGroup.from_layers(
+                {
+                    name: FullAttentionManager.layer_config(
+                        AttentionSpec(
+                            block_size=BLOCK_SIZE,
+                            num_kv_heads=1,
+                            head_size=64,
+                            dtype=torch.bfloat16,
+                        )
+                    )
+                    for name in ["layers.0.self_attn", "draft_layers.0.self_attn"]
+                }
             )
         ],
         kv_cache_layout="LBNHC",
@@ -151,7 +158,7 @@ def test_lookahead_pages_are_not_prefix_hits():
     assert [pos for _, pos in model.writes] == list(range(16, len(prompt) + 3))
 
 
-@pytest.mark.parametrize("event", ["finished", "preempted", "resumed"])
+@pytest.mark.parametrize("event", ["finished", "preempted"])
 def test_exhaustion_and_lifecycle_return_lookahead_to_scheduler(event):
     manager = _manager(num_blocks=5)
     free_before = manager.block_pool.get_num_free_blocks()
@@ -170,7 +177,6 @@ def test_exhaustion_and_lifecycle_return_lookahead_to_scheduler(event):
     runner._reconcile_request_lifecycle(
         {"first"} if event == "finished" else set(),
         preempted_req_ids={"first"} if event == "preempted" else set(),
-        resumed_req_ids={"first"} if event == "resumed" else set(),
     )
     assert "first" not in proposer._draft_seq_lens
     assert "first" not in proposer._spec_kv_writes
@@ -205,7 +211,7 @@ def test_scheduler_context_limit_caps_draft_writes(prompt_len):
     assert manager.allocate_slots(request, prompt_len, num_lookahead_tokens=3)
     model = _WriteTrackingModel()
     proposer = _proposer(model, max_model_len=4096)
-    proposer.adopt_scheduler_group(0, 32)
+    adopt_draft_group(proposer, 0, 32)
 
     drafts = proposer.propose(_prefill(manager, request, k=3))
 

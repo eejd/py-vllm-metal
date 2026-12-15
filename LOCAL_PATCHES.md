@@ -1,6 +1,6 @@
 # Local patches (`local` branch)
 
-`local` = upstream release `v0.33.0` (merged 2026-11-14) + the `topic/*` branches below. Two earlier topics are gone from this tree: `request-lifecycle` (superseded on v0.33.0; tip archived as tag `archive/topic-request-lifecycle-v0.31`) and `gemma4-assistant-probe` (obsolete; upstream deleted the shim). `v0.31.0-local02` and older tags still contain them. See `UPSTREAM.md`.
+`local` = upstream release `v0.35.0` (merged 2026-12-15) + the `topic/*` branches below. Earlier topics are gone from this tree: `request-lifecycle` (superseded on v0.33.0; tip archived as tag `archive/topic-request-lifecycle-v0.31`), `gemma4-assistant-probe` (obsolete; upstream deleted the shim) and `sampler-compile-failure` (superseded on v0.35.0: upstream #1498 removed `@torch.compile` from the logprob rank op, so no compile failure can occur; upstream test `tests/test_sampling.py::test_gather_logprobs_runs_eagerly_without_torch_compile`). `v0.33.0-local02` and older tags still contain them. See `UPSTREAM.md`.
 It is the source of the MacPorts port `py-vllm-metal-local` (tag `v<base>-local<NN>`).
 `main` is a fast-forward mirror of `vllm-project/vllm-metal` `main` and is never edited; the topics
 are written against `main` and applied to the release base. Each topic is ONE upstreamable change

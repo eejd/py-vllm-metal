@@ -22,20 +22,22 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheSpec,
+    KVCacheLayerConfig,
 )
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 
+from vllm_metal.hub import HubCache
 from vllm_metal.stt.loader import resolve_model_path
 from vllm_metal.stt.policy import STT_SCHED_BLOCK_BYTES, STT_SCHED_NOMINAL_HEAD_SIZE
 from vllm_metal.stt.runtime import STTRuntimeAdapter
 from vllm_metal.stt.sampling import STTSampling
 from vllm_metal.stt.serve import VLLMSTTRequestAdapter
 from vllm_metal.v1.model_lifecycle import load_stt_model
-from vllm_metal.v1.sampling_batch import MetalSampler
+from vllm_metal.v1.sampling import Sampler
 
 logger = init_logger(__name__)
 
@@ -52,7 +54,7 @@ class STTModelRunner:
 
         self.model: Any = None
         self._stt_runtime_adapter: STTRuntimeAdapter | None = None
-        self._sampler = MetalSampler()
+        self._sampler = Sampler()
 
         # execute_model stashes the output here; sample_tokens returns it,
         # matching the engine's execute -> sample handoff.
@@ -66,12 +68,20 @@ class STTModelRunner:
         """Load the STT model and build its per-model runtime adapter."""
         model_name = str(
             resolve_model_path(
-                self.model_config.model, revision=self.model_config.revision
+                self.model_config.model,
+                revision=self.model_config.revision,
+                hub=HubCache.from_config(self.vllm_config),
             )
         )
         model = load_stt_model(model_name, self.model_config.dtype)
         self.model = model
         self._stt_runtime_adapter = model.create_runtime_adapter(model_name)
+
+    def probe_forward(self) -> None:
+        if self.model is None:
+            raise RuntimeError("Model is not loaded")
+        assert self._stt_runtime_adapter is not None
+        self._stt_runtime_adapter.warm_up()
 
     def warm_up(self) -> None:
         """Run a dummy encode so the model JIT-compiles before serving."""
@@ -99,18 +109,20 @@ class STTModelRunner:
         """STT allocates no KV cache, so report nominal scheduler memory."""
         return "stt_nominal"
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        """Return a minimal placeholder spec.
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """Return a minimal placeholder layer.
 
         STT allocates no real KV cache; this only satisfies vLLM scheduler
-        initialization, which expects at least one attention layer spec.
+        initialization, which expects at least one attention layer.
         """
         return {
-            "layers.0.self_attn": FullAttentionSpec(
-                block_size=self.cache_config.block_size,
-                num_kv_heads=1,
-                head_size=STT_SCHED_NOMINAL_HEAD_SIZE,
-                dtype=torch.float16,
+            "layers.0.self_attn": FullAttentionManager.layer_config(
+                AttentionSpec(
+                    block_size=self.cache_config.block_size,
+                    num_kv_heads=1,
+                    head_size=STT_SCHED_NOMINAL_HEAD_SIZE,
+                    dtype=torch.float16,
+                )
             ),
         }
 
@@ -177,7 +189,6 @@ class STTModelRunner:
         assert self._stt_runtime_adapter is not None
 
         req_ids: list[str] = []
-        req_id_to_index: dict[str, int] = {}
         sampled_tokens: list[list[int]] = []
 
         eot_token = self._stt_runtime_adapter.eot_token
@@ -195,7 +206,6 @@ class STTModelRunner:
             )
 
             req_ids.append(stt_request.req_id)
-            req_id_to_index[stt_request.req_id] = len(req_ids) - 1
             sampled_tokens.append(tokens)
 
         # Handle cached requests: STT processes everything in one shot,
@@ -203,13 +213,11 @@ class STTModelRunner:
         cached_req_ids = list(scheduler_output.scheduled_cached_reqs.req_ids)
         for req_id in cached_req_ids:
             req_ids.append(req_id)
-            req_id_to_index[req_id] = len(req_ids) - 1
             sampled_tokens.append([eot_token])
 
         if not req_ids:
             return ModelRunnerOutput(
                 req_ids=[],
-                req_id_to_index={},
                 sampled_token_ids=[],
                 logprobs=None,
                 prompt_logprobs_dict={},
@@ -218,7 +226,6 @@ class STTModelRunner:
 
         self._pending_output = ModelRunnerOutput(
             req_ids=req_ids,
-            req_id_to_index=req_id_to_index,
             sampled_token_ids=sampled_tokens,
             logprobs=None,
             prompt_logprobs_dict={},

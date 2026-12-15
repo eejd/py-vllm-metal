@@ -104,9 +104,9 @@ configured limit does not change the block-table shape.
 Run the real-checkpoint lifecycle test with:
 
 ```bash
-pytest -m slow tests/test_block_draft_serving_e2e.py
-pytest -m slow tests/test_block_draft_schedule_e2e.py
-pytest -m slow tests/test_block_draft_prefix_caching_e2e.py -k dflash
+pytest -m slow tests/e2e/test_block_draft_serving_e2e.py
+pytest -m slow tests/e2e/test_block_draft_schedule_e2e.py
+pytest -m slow tests/e2e/test_block_draft_prefix_caching_e2e.py -k dflash
 python -m tools.check_parity --method dflash --model mlx-community/Qwen3-4B-4bit --max-tokens 32 --output-dir /path/to/new-parity-results
 python -m tools.check_parity --method dflash --model mlx-community/Qwen3-4B-4bit --max-tokens 32 --batch-size 1 2 4 \
     --draft-schedule '[[1,1,3],[2,2,1],[3,4,0]]' \
@@ -168,6 +168,13 @@ this experimental mode in a deployment.
   uniform FP32, FP16, or BF16 weights, full attention, and default RoPE.
   Incompatible tensor names, shapes, precision, non-finite weights, and
   unsupported checkpoint semantics fail explicitly.
+- Speculators checkpoints (`speculators_model_type: "dflash"`, for example
+  [RedHatAI/Qwen3-8B-speculator.dflash](https://huggingface.co/RedHatAI/Qwen3-8B-speculator.dflash))
+  are also accepted. Their `aux_hidden_state_layer_ids` are hidden-state
+  indices, so ID `i` is target layer `i - 1` above. A sliding layer attends to
+  the `sliding_window` context positions before the block and to its own block,
+  causally unless `sliding_window_non_causal` is true. The stored
+  `embed_tokens` and `lm_head` are copies of the target's and are not loaded.
 - Target geometry checks establish structural compatibility. Use the target
   named by the checkpoint's model card; equal geometry alone does not establish
   tokenizer identity or training compatibility. `load_dflash` requires the

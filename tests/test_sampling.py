@@ -9,22 +9,21 @@ import pytest
 import torch
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
-from vllm.utils.torch_utils import make_tensor_with_pad
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.outputs import LogprobsLists
-from vllm.v1.sample.logits_processor import LogitsProcessors
-from vllm.v1.sample.metadata import SamplingMetadata
-from vllm.v1.sample.sampler import Sampler
 
 from tests.stub_runner import make_stub_runner
 from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1 import sampling_batch
+from vllm_metal.v1.logits_processors import LogitsProcessors
 from vllm_metal.v1.model_runner import (
     PrefillRequest,
     RequestState,
     _ExecutionBatch,
 )
+from vllm_metal.v1.sampling import Sampler, SamplingMetadata
+from vllm_metal.v1.sampling.torch_utils import make_tensor_with_pad
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
     create_request_generator,
@@ -403,11 +402,7 @@ class TestV1SamplingBatch:
         self, temperatures
     ) -> None:
         all_greedy = all(t == 0.0 for t in temperatures)
-        # Dominant padding must never enter the random path's candidate set.
-        padding = -mx.inf if all_greedy else 100.0
-        logits = mx.array(
-            [[0.0, 3.0, 2.0, 1.0, padding], [1.0, 2.0, 3.0, 0.0, padding]]
-        )
+        logits = mx.array([[0.0, 3.0, 2.0, 1.0], [1.0, 2.0, 3.0, 0.0]])
         batch = SamplingBatch(
             [SamplingParams(temperature=t, top_k=3, top_p=0.8) for t in temperatures],
             [[1], [2]],
@@ -425,7 +420,7 @@ class TestV1SamplingBatch:
         assert len(result.token_ids) == 2
         for row, temperature in enumerate(temperatures):
             if temperature == 0.0:
-                assert result.token_ids[row] == int(mx.argmax(logits[row, :4]).item())
+                assert result.token_ids[row] == int(mx.argmax(logits[row]).item())
             else:
                 assert result.token_ids[row] in {1, 2}
         assert result.logprobs is None
@@ -853,7 +848,6 @@ class TestV1SamplingBatch:
                 SamplingBatch.native_sample_tokens(
                     logits,
                     params,
-                    vocab_size=len(probs),
                     next_native_rng_key=lambda: next(keys),
                     output_lengths=[0],
                 ).item()
@@ -869,7 +863,6 @@ class TestV1SamplingBatch:
         for seed in range(40):
             logits = mx.array([[4.0, 2.0, 0.0, -2.0]], dtype=mx.float32)
             sp = SamplingParams(temperature=2.0, min_p=0.3, seed=seed)
-            assert not SamplingBatch.params_allow_native_random([sp])
             batch = SamplingBatch(
                 [sp],
                 [[1]],
@@ -978,36 +971,46 @@ class TestV1SamplingBatch:
 
         assert metadata.max_num_logprobs == 5
 
-    def test_sampling_metadata_rejects_full_vocab_logprobs(self) -> None:
-        batch = SamplingBatch(
-            [SamplingParams(temperature=0.0, logprobs=-1)],
-            [[1, 2, 3]],
-            [[]],
-            vocab_size=VOCAB_SIZE,
+    @pytest.mark.parametrize(
+        "mode", ["raw_logprobs", "processed_logprobs", "raw_logits", "processed_logits"]
+    )
+    @pytest.mark.parametrize("specific", [False, True], ids=["topk", "specific_ids"])
+    def test_full_vocab_scores_in_a_mixed_batch(
+        self, mode: str, specific: bool
+    ) -> None:
+        # Token 0 wins on raw logits but is disallowed in row 0.
+        logits = mx.array([[4.0, 1.0, 3.0, 2.0], [0.0, 3.0, 2.0, 1.0]])
+        other = (
+            SamplingParams(temperature=0, logprob_token_ids=[3, 0])
+            if specific
+            else SamplingParams(temperature=0, logprobs=2)
         )
-
-        with pytest.raises(
-            NotImplementedError,
-            match="Metal runner does not support logprobs=-1 yet",
-        ):
-            batch.make_sampling_metadata()
-
-    def test_sampling_metadata_rejects_mixed_full_vocab_logprobs(self) -> None:
         batch = SamplingBatch(
             [
-                SamplingParams(temperature=0.0, logprobs=-1),
-                SamplingParams(temperature=0.0, logprobs=2),
+                SamplingParams(temperature=0, logprobs=-1, allowed_token_ids=[1, 2, 3]),
+                other,
             ],
-            [[1, 2, 3], [4, 5]],
+            [[1], [1]],
             [[], []],
-            vocab_size=VOCAB_SIZE,
+            vocab_size=4,
         )
 
-        with pytest.raises(
-            NotImplementedError,
-            match="Metal runner does not support logprobs=-1 yet",
-        ):
-            batch.make_sampling_metadata()
+        result = sample_from_logits(logits, batch, Sampler(logprobs_mode=mode))
+
+        assert result.token_ids == [2, 1]
+        rows = result.logprobs
+        assert rows is not None
+        expected = torch.tensor([4.0, 1.0, 3.0, 2.0])
+        if mode.startswith("processed"):
+            expected[0] = -torch.inf
+        if mode.endswith("logprobs"):
+            expected = expected.log_softmax(dim=0)
+        ids = [2, *expected.argsort(descending=True).tolist()]
+        assert rows.logprob_token_ids[0].tolist() == ids
+        np.testing.assert_allclose(rows.logprobs[0], expected[ids].numpy(), atol=1e-6)
+        assert rows.sampled_token_ranks[0] == ids[1:].index(2) + 1
+        expected_other = [1, 3, 0] if specific else [1, 1, 2]
+        assert rows.logprob_token_ids[1, :3].tolist() == expected_other
 
     def test_sample_from_logits_returns_logprobs_for_greedy_request(self) -> None:
         logits = mx.array([[0.0, 1.0, 4.0, 2.0]], dtype=mx.float32)
@@ -1239,7 +1242,7 @@ class TestV1SamplingBatch:
             data_parallel_rank=None,
             external_req_id="req-1",
         )
-        output_processor = OutputProcessor(tokenizer=None, log_stats=False)
+        output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
         output_processor.add_request(request, prompt=None)
 
         result = output_processor.process_outputs(
@@ -1461,3 +1464,60 @@ class TestV1PenaltyTokenAccounting:
         output = Sampler().forward(logits, metadata)
 
         assert int(output.sampled_token_ids[0, 0].item()) == alternative_token
+
+
+def test_vllm_metal_no_longer_imports_removed_v1_sampling_modules() -> None:
+    """The switchover is complete: nothing under ``vllm_metal``, ``tests`` or
+    ``tools`` imports the V1 sampling modules or names that
+    vllm-project/vllm#63373 removes. The vendored stack lives in
+    ``vllm_metal.v1.sampling``."""
+    import ast
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    removed = {
+        "vllm.v1.sample.sampler",
+        "vllm.v1.sample.metadata",
+        "vllm.v1.sample.logits_processor",
+        "vllm.v1.sample.thinking_budget_state",
+        "vllm.v1.sample.ops.penalties",
+        "vllm.v1.sample.ops.bad_words",
+        "vllm.v1.sample.ops.logprobs",
+    }
+    # Names #63373 removes from modules it keeps.
+    removed_names = {
+        "vllm.v1.sample.ops.topk_topp_sampler": {"TopKTopPSampler", "random_sample"},
+        "vllm.utils.torch_utils": {"make_tensor_with_pad"},
+    }
+
+    def hits(module: str, names: set[str]) -> bool:
+        # Submodule paths (e.g. logits_processor.state) count as the package.
+        if any(module == name or module.startswith(name + ".") for name in removed):
+            return True
+        return bool(names & removed_names.get(module, set()))
+
+    offenders = []
+    paths = [
+        path
+        for package in ("vllm_metal", "tests", "tools")
+        for path in (repo / package).rglob("*.py")
+    ]
+    for path in paths:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom) and hits(
+                node.module or "", {alias.name for alias in node.names}
+            ):
+                offenders.append(f"{path.relative_to(repo)}:{node.lineno}")
+            elif isinstance(node, ast.Import) and any(
+                hits(alias.name, set()) for alias in node.names
+            ):
+                offenders.append(f"{path.relative_to(repo)}:{node.lineno}")
+    assert offenders == []
+
+
+def test_gather_logprobs_runs_eagerly_without_torch_compile() -> None:
+    logprobs = torch.log_softmax(torch.tensor([[0.0, 3.0, 1.0, 2.0]]), dim=-1)
+    with torch.compiler.set_stance("fail_on_recompile"):
+        result = Sampler.gather_logprobs(logprobs, 2, torch.tensor([3]))
+    assert result.selected_token_ranks.tolist() == [2]
+    assert result.logprob_token_ids.tolist() == [[3, 1, 3]]

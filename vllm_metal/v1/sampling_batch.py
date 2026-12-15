@@ -12,57 +12,26 @@ from typing import ClassVar, Literal
 import mlx.core as mx
 import numpy as np
 import torch
-from torch._dynamo.exc import BackendCompilerFailed
-from torch._inductor.exc import CppCompileError
-from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
-from vllm.utils.torch_utils import make_tensor_with_pad
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplerOutput
-from vllm.v1.sample.logits_processor import (
+
+from vllm_metal.metal import get_ops
+from vllm_metal.tensor_bridge import mlx_to_torch
+from vllm_metal.v1.logits_processors import (
+    BatchMinPLogitsProcessor,
     BatchUpdate,
-    LogitBiasLogitsProcessor,
     LogitsProcessor,
     LogitsProcessors,
+)
+from vllm_metal.v1.sampling import Sampler, SamplingMetadata
+from vllm_metal.v1.sampling.builtin_logits_processors import (
+    LogitBiasLogitsProcessor,
     MinTokensLogitsProcessor,
 )
-from vllm.v1.sample.metadata import SamplingMetadata
-from vllm.v1.sample.sampler import Sampler
-
-from vllm_metal.tensor_bridge import mlx_to_torch
-from vllm_metal.v1.logits_processors import BatchMinPLogitsProcessor
+from vllm_metal.v1.sampling.torch_utils import make_tensor_with_pad
 
 GREEDY_TEMPERATURE_EPS = 1e-5
 _EMPTY_LOGITSPROCS = LogitsProcessors()
-logger = init_logger(__name__)
-
-
-class MetalSampler(Sampler):
-    """Retry only logprob gathering, not sampling, when compilation fails."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._logprobs_eager = False
-
-    def _gather_with_fallback(self, gather, *args, **kwargs):
-        if not self._logprobs_eager:
-            try:
-                return gather(*args, **kwargs)
-            except (BackendCompilerFailed, CppCompileError) as exc:
-                self._logprobs_eager = True
-                logger.warning(
-                    "Sampler logprob compilation failed; falling back to eager: %s",
-                    exc,
-                )
-        with torch.compiler.set_stance("force_eager"):
-            return gather(*args, **kwargs)
-
-    def gather_logprobs(self, *args, **kwargs):
-        return self._gather_with_fallback(super().gather_logprobs, *args, **kwargs)
-
-    def gather_specific_token_logprobs(self, *args, **kwargs):
-        return self._gather_with_fallback(
-            super().gather_specific_token_logprobs, *args, **kwargs
-        )
 
 
 @dataclass(frozen=True)
@@ -135,18 +104,6 @@ class SamplingBatch:
             and sampling_params.repetition_penalty == 1.0
             for sampling_params in self.sampling_params_list
         )
-
-    @property
-    def max_num_logprobs(self) -> int | None:
-        """Return the batch-wide sample-logprobs request, if any."""
-        requested = [
-            sampling_params.logprobs
-            for sampling_params in self.sampling_params_list
-            if sampling_params.logprobs is not None
-        ]
-        if any(num_logprobs == -1 for num_logprobs in requested):
-            raise NotImplementedError("Metal runner does not support logprobs=-1 yet")
-        return max(requested) if requested else None
 
     @property
     def needs_logprobs(self) -> bool:
@@ -262,28 +219,23 @@ class SamplingBatch:
     def params_allow_native_random(
         sampling_params_list: Sequence[SamplingParams],
         output_lengths: Sequence[int] | None = None,
-        *,
-        allow_seed: bool = False,
     ) -> bool:
-        """Whether MLX categorical sampling matches *sampling_params_list*.
+        """Whether the native MLX sampler supports *sampling_params_list*.
 
         Requests must use plain temperature/top-k/top-p/min-p sampling; the
         mask is built per row, so rows may mix greedy (temperature 0) with
         random sampling and differ in top-k/top-p/min-p. Requests with sample
         logprobs, structured outputs, or ``logit_bias`` stay on the torch path.
         ``output_lengths`` is as in :meth:`params_allow_native_greedy`.
-        Seeded requests are admitted only with ``allow_seed``: the synchronous
-        sample path derives a per-request key from the seed and the row's
-        output length (see :func:`native_sampling_key`), while the deferred decode
-        pipeline keeps them out.
+        Sync and deferred seeded keys use the row's output length before
+        sampling (see :func:`native_sampling_key`).
         """
         if not sampling_params_list:
             return False
         return not SamplingBatch._min_tokens_pending(
             sampling_params_list, output_lengths
         ) and all(
-            (allow_seed or sp.seed is None)
-            and sp.frequency_penalty == 0.0
+            sp.frequency_penalty == 0.0
             and sp.presence_penalty == 0.0
             and sp.repetition_penalty == 1.0
             and sp.num_logprobs is None
@@ -320,31 +272,25 @@ class SamplingBatch:
         logits_2d: mx.array,
         sampling_params_list: Sequence[SamplingParams],
         *,
-        vocab_size: int,
         next_native_rng_key: Callable[[], mx.array] | None,
         output_lengths: Sequence[int],
-        allow_seed: bool = False,
     ) -> mx.array:
-        """Build the lazy native token graph for an eligible batch.
+        """Build the lazy native token graph from vocabulary-width logits.
 
-        ``output_lengths`` holds the tokens already generated per row. With
-        ``allow_seed`` each seeded row draws from :func:`native_sampling_key`
-        instead of the shared step key; without it, seeded rows are rejected
-        as a gate desync.
+        ``output_lengths`` holds the tokens already generated per row. Each
+        seeded row draws from :func:`native_sampling_key` instead of the shared
+        step key.
 
-        Uses greedy argmax when the batch allows it, otherwise the temperature/
-        top-k/top-p categorical graph over the vocab-sliced logits (unlike
-        argmax, categorical can select a padded lm_head column). The caller
-        owns evaluation and RNG state; ``next_native_rng_key`` is consumed only
-        when an unseeded random row draws from it, so all-seeded batches leave
-        the engine's native sampling counter untouched.
+        The caller owns evaluation and RNG state.
+        ``next_native_rng_key`` advances the engine counter only when an unseeded
+        random row needs a draw.
         Raises on batches neither native path admits — the caller must not
         let those reach here.
         """
         if cls.params_allow_native_greedy(sampling_params_list, output_lengths):
             return mlx_greedy_tokens(logits_2d)
         random_eligible = cls.params_allow_native_random(
-            sampling_params_list, output_lengths, allow_seed=allow_seed
+            sampling_params_list, output_lengths
         )
         if next_native_rng_key is not None and random_eligible:
             row_keys = None
@@ -358,7 +304,7 @@ class SamplingBatch:
                 for sp in sampling_params_list
             )
             return cls._native_random_tokens(
-                logits_2d[..., :vocab_size],
+                logits_2d,
                 sampling_params_list,
                 next_native_rng_key() if needs_engine_key else None,
                 row_keys=row_keys,
@@ -371,47 +317,45 @@ class SamplingBatch:
         )
 
     @staticmethod
-    def _sorted_candidate_logits(
+    def _apply_min_p_mask(
         scaled_logits: mx.array,
+        min_p: Sequence[float],
+    ) -> mx.array:
+        """Mask logits below ``max(row) + log(min_p)`` in log space.
+
+        Matches vLLM's ``min_p`` kernel without sorting or computing softmax.
+        Rows with ``min_p <= 0`` stay untouched.
+        """
+        max_logits = mx.max(scaled_logits, axis=-1, keepdims=True)
+        min_p_values = mx.array(min_p, dtype=mx.float32)[:, None]
+        threshold = max_logits + mx.log(min_p_values)
+        return mx.where(
+            (min_p_values > 0) & (scaled_logits < threshold), -mx.inf, scaled_logits
+        )
+
+    @staticmethod
+    def _filter_candidate_logits(
+        logits: mx.array,
         top_k: Sequence[int],
         top_p: Sequence[float],
         min_p: Sequence[float],
-    ) -> tuple[mx.array, mx.array]:
-        """Per-row top-k/min-p/top-p masking in descending-sorted order.
+        temperatures: Sequence[float] | None = None,
+    ) -> mx.array:
+        """Per-row temperature/top-k/min-p/top-p masking in vocabulary order.
 
-        ``top_k``/``top_p``/``min_p`` hold one host value per row
-        (``top_k <= 0`` means no top-k), so the graph stays lazy: nothing
-        here evaluates an array. Returns ``(sorted_logits, sorted_token_ids)``:
-        every row's candidate logits in descending order with masked positions
-        at ``-inf``, and the vocab ids at those positions.
-
-        The whole vocabulary is sorted, not just the ``max(top_k)`` largest
-        logits: top-k masks by value, so a row whose k-th largest logit is
-        tied keeps every token sharing that value, and a candidate set cut to
-        ``max(top_k)`` would drop the ones past it.
+        Dispatches the shared Metal ``sampling_filter`` kernel without sorting
+        the vocabulary or materializing an intermediate float32 copy. Returns
+        lazy float32 logits in original vocabulary order with masked entries
+        set to ``-inf``.
         """
-        vocab_size = int(scaled_logits.shape[-1])
-        effective_k = [k if 0 < k < vocab_size else vocab_size for k in top_k]
-        sorted_idx = mx.argsort(scaled_logits, axis=-1)[..., ::-1]
-        sorted_desc = mx.take_along_axis(scaled_logits, sorted_idx, axis=-1)
-
-        if any(k < vocab_size for k in effective_k):
-            # Value threshold (not rank) so boundary ties survive like vLLM's
-            # top-k mask keeps every logit >= the k-th largest.
-            kth_pos = mx.array([k - 1 for k in effective_k], dtype=mx.int32)[:, None]
-            kth_value = mx.take_along_axis(sorted_desc, kth_pos, axis=-1)
-            sorted_desc = mx.where(sorted_desc < kth_value, -mx.inf, sorted_desc)
-        if any(p > 0.0 for p in min_p):
-            min_p_col = mx.array(min_p, dtype=mx.float32)[:, None]
-            sorted_probs = mx.softmax(sorted_desc, axis=-1)
-            keep = sorted_probs >= min_p_col * sorted_probs[..., :1]
-            sorted_desc = mx.where(keep, sorted_desc, -mx.inf)
-        if any(p < 1.0 for p in top_p):
-            top_p_col = mx.array(top_p, dtype=mx.float32)[:, None]
-            sorted_probs = mx.softmax(sorted_desc, axis=-1)
-            leading_mass = mx.cumsum(sorted_probs, axis=-1) - sorted_probs
-            sorted_desc = mx.where(leading_mass < top_p_col, sorted_desc, -mx.inf)
-        return sorted_desc, sorted_idx
+        temps = temperatures if temperatures is not None else [1.0] * len(top_k)
+        return get_ops().sampling_filter(
+            logits,
+            mx.array(temps, dtype=mx.float32),
+            mx.array(top_k, dtype=mx.int32),
+            mx.array(top_p, dtype=mx.float32),
+            mx.array(min_p, dtype=mx.float32),
+        )
 
     @classmethod
     def _native_random_tokens(
@@ -434,58 +378,61 @@ class SamplingBatch:
         stateless, but the runner keeps a global counter, so unseeded draws
         depend on scheduling, sub-batch order and batch composition and are
         reproducible only for a fixed request schedule.
-        ``key`` may be ``None`` only when every other row is greedy; those
-        rows then take their top-1 candidate without a draw.
-
-        Greedy rows (temperature below ``GREEDY_TEMPERATURE_EPS``) ride along
-        as a top-1 candidate set at unit temperature so that every row of the
-        batch has a drawable distribution, and their drawn token is then
-        replaced by the argmax: top-k masks by value, so an exact tie at a
-        greedy row's maximum would otherwise leave the draw to pick between
-        the tied tokens where vLLM's greedy path is deterministic.
+        ``key`` may be ``None`` if no unseeded row needs a random draw.
+        Greedy rows use zero temperature and break ties by vocabulary ID.
         """
-        greedy_rows: list[bool] = []
+        from vllm_metal.metal import get_ops
+
+        vocab_size = logits_2d.shape[1]
         temperatures: list[float] = []
         top_k: list[int] = []
         top_p: list[float] = []
         min_p: list[float] = []
         for sp in sampling_params_list:
-            greedy_rows.append(sp.temperature < GREEDY_TEMPERATURE_EPS)
             if sp.temperature < GREEDY_TEMPERATURE_EPS:
-                temperatures.append(1.0)
-                top_k.append(1)
+                temperatures.append(0.0)
+                top_k.append(0)
                 top_p.append(1.0)
                 min_p.append(0.0)
             else:
                 temperatures.append(sp.temperature)
-                top_k.append(sp.top_k)
+                # A top_k at or above the vocabulary disables top-k; the
+                # kernel takes int32, which a larger request value overflows.
+                top_k.append(sp.top_k if 0 < sp.top_k < vocab_size else 0)
                 top_p.append(sp.top_p)
                 min_p.append(sp.min_p)
-        scaled = (
-            logits_2d.astype(mx.float32)
-            / mx.array(temperatures, dtype=mx.float32)[:, None]
+        # Keep request-key ownership above the lazy primitive. Seeded rows use
+        # their own key; unseeded rows retain their position in the batch draw.
+        fallback_key = key if key is not None else mx.zeros((2,), dtype=mx.uint32)
+        row_keys = row_keys if row_keys is not None else [None] * len(temperatures)
+        keys = mx.stack([k if k is not None else fallback_key for k in row_keys])
+        seeds = keys.view(mx.int64).reshape(-1)
+        positions = mx.array(
+            [0 if k is not None else i for i, k in enumerate(row_keys)], dtype=mx.int64
         )
-        sorted_desc, sorted_idx = cls._sorted_candidate_logits(
-            scaled, top_k, top_p, min_p
-        )
-        if key is None:
-            position = mx.zeros((sorted_desc.shape[0],), dtype=mx.uint32)
-        else:
-            position = mx.random.categorical(sorted_desc, axis=-1, key=key)
-        if row_keys is not None and any(k is not None for k in row_keys):
-            rows = [
-                position[i]
-                if row_key is None
-                else mx.random.categorical(sorted_desc[i], axis=-1, key=row_key)
-                for i, row_key in enumerate(row_keys)
-            ]
-            position = mx.stack(rows).astype(position.dtype)
-        tokens = mx.take_along_axis(sorted_idx, position[:, None], axis=-1)[:, 0]
-        if any(greedy_rows):
-            tokens = mx.where(
-                mx.array(greedy_rows), mlx_greedy_tokens(logits_2d), tokens
+        needs_min_p = any(m > 0.0 for m in min_p)
+        needs_filter = any(0 < k or p != 1.0 for k, p in zip(top_k, top_p, strict=True))
+        if needs_filter:
+            values = cls._filter_candidate_logits(
+                logits_2d, top_k, top_p, min_p, temperatures=temperatures
             )
-        return tokens
+            temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
+        elif needs_min_p:
+            # Filters consume scaled logits. Preserve zero for the final greedy draw.
+            scales = mx.array(
+                [t if t != 0 else 1.0 for t in temperatures], dtype=mx.float32
+            )
+            scaled = logits_2d.astype(mx.float32) / scales[:, None]
+            values = cls._apply_min_p_mask(scaled, min_p)
+            temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
+        else:
+            values = logits_2d.astype(mx.float32)
+        return get_ops().gumbel_sample(
+            values,
+            seeds,
+            positions,
+            mx.array(temperatures, dtype=mx.float32),
+        )
 
     def _make_temperature(self) -> torch.Tensor | None:
         if self.all_greedy:
@@ -619,14 +566,12 @@ class SamplingBatch:
         matching vLLM, which prefers the specific IDs over ``logprobs``.
         """
         token_ids_by_row: dict[int, list[int]] = {}
-        for i, sampling_params in enumerate(self.sampling_params_list):
-            if sampling_params.logprob_token_ids:
-                token_ids_by_row[i] = list(sampling_params.logprob_token_ids)
-        topk_requests = [
-            (i, sampling_params.logprobs)
-            for i, sampling_params in enumerate(self.sampling_params_list)
-            if i not in token_ids_by_row and sampling_params.logprobs is not None
-        ]
+        topk_requests = []
+        for i, params in enumerate(self.sampling_params_list):
+            if params.logprob_token_ids:
+                token_ids_by_row[i] = params.logprob_token_ids
+            elif (k := params.logprobs) is not None:
+                topk_requests.append((i, self.vocab_size if k == -1 else k))
         return token_ids_by_row, topk_requests
 
     @property
@@ -651,12 +596,11 @@ class SamplingBatch:
         each row's token IDs from them, so top-k rows rank the values
         ``--logprobs-mode`` selects.
         """
-        max_num_logprobs = self.max_num_logprobs
         if self.mixes_topk_and_specific_logprobs:
             return -1, None
         token_ids_by_row, topk_requests = self._split_logprob_requests()
         if not token_ids_by_row:
-            return max_num_logprobs, None
+            return max((k for _, k in topk_requests), default=None), None
         for i, _ in topk_requests:
             token_ids_by_row[i] = []
         return None, token_ids_by_row
@@ -678,11 +622,12 @@ class SamplingBatch:
             )
         logprobs = output.logprobs_tensors.logprobs
         sampled = output.sampled_token_ids[:, 0]
-        token_ids_by_row, topk_requests = self._split_logprob_requests()
+        specific_ids, topk_requests = self._split_logprob_requests()
         max_topk = max(num_logprobs for _, num_logprobs in topk_requests)
         topk_token_ids = torch.topk(logprobs, max_topk, dim=-1).indices
+        token_ids_by_row: dict[int, list[int] | torch.Tensor] = dict(specific_ids)
         for i, num_logprobs in topk_requests:
-            token_ids_by_row[i] = topk_token_ids[i, :num_logprobs].tolist()
+            token_ids_by_row[i] = topk_token_ids[i, :num_logprobs]
         tensors = sampler.gather_specific_token_logprobs(
             logprobs, token_ids_by_row, sampled.long()
         )
@@ -705,7 +650,7 @@ class SamplingBatch:
                     )
                 )
             )
-        upstream_processors = [
+        builtin_processor_classes = [
             processor_cls
             for processor_cls, needed in (
                 (
@@ -721,8 +666,8 @@ class SamplingBatch:
             )
             if needed
         ]
-        if upstream_processors:
-            # These vLLM processors track rows of a persistent batch; adding
+        if builtin_processor_classes:
+            # These vendored vLLM processors track rows of a persistent batch; adding
             # every row rebuilds that state for this step's batch.
             batch_update = BatchUpdate(
                 batch_size=len(self.sampling_params_list),
@@ -738,7 +683,7 @@ class SamplingBatch:
                 ),
                 moved=(),
             )
-            for processor_cls in upstream_processors:
+            for processor_cls in builtin_processor_classes:
                 processor = processor_cls(None, self.SAMPLER_DEVICE, False)
                 processor.update_state(batch_update)
                 processors.append(processor)
@@ -854,16 +799,14 @@ def sample_from_logits(
         and not batch.needs_logprobs
         and batch.generators_are_seeded()
         and SamplingBatch.params_allow_native_random(
-            batch.sampling_params_list, batch.output_lengths, allow_seed=True
+            batch.sampling_params_list, batch.output_lengths
         )
     ):
         tokens = SamplingBatch.native_sample_tokens(
             logits_2d,
             batch.sampling_params_list,
-            vocab_size=batch.vocab_size,
             next_native_rng_key=next_native_rng_key,
             output_lengths=batch.output_lengths,
-            allow_seed=True,
         )
         mx.eval(tokens)
         return _SamplingResult(tokens.tolist())

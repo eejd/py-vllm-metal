@@ -69,6 +69,7 @@ from vllm_metal.attention.context import (
     prepare_unified,
 )
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
+from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
 from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
@@ -83,7 +84,9 @@ if TYPE_CHECKING:
 
     from vllm.config import ParallelConfig
     from vllm.config.speculative import SpeculativeConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
+    from vllm_metal.attention.caches.storage import KVCacheStorage
     from vllm_metal.v1.model_adapter import ModelAdapter
     from vllm_metal.v1.model_runner import (
         MetalModelRunner,
@@ -195,10 +198,9 @@ class DraftModelProposer(NoOwnKVProposer):
         # never correctness.
         self._spec_kv_writes: dict[str, dict[int, tuple[int, int]]] = {}
         # Scheduler-owned KV-cache group for committed tokens and lookahead.
-        # Unknown at construction time -- the physical backend below is
-        # built before the scheduler has decided kv_cache_config (see
-        # ModelCachePolicy._adopt_draft_scheduler_group) -- so this is set
-        # later via adopt_scheduler_group().
+        # Unknown at construction time -- the engine decides kv_cache_config
+        # after weights load -- so bind_paged_cache() sets both once the
+        # shared storage exists.
         self._scheduler_group_index: int | None = None
         self._dims: DraftDims | None = None
         self._draft_model_name: str | None = None
@@ -217,9 +219,10 @@ class DraftModelProposer(NoOwnKVProposer):
         max_num_seqs: int,
         block_size: int,
         allow_deferred_zero_k_ingest: bool,
+        hub: HubCache = DEFAULT_HUB_CACHE,
     ) -> DraftModelProposer:
         """Load draft weights without binding the paged cache."""
-        model, dims = _load_draft_model(speculative_config, parallel_config)
+        model, dims = _load_draft_model(speculative_config, parallel_config, hub)
         # The capability probe uses isolated native caches and must run before
         # patch_model() installs attention wrappers that require a paged
         # context. Unsupported model heads retain the full-logits fallback.
@@ -277,36 +280,50 @@ class DraftModelProposer(NoOwnKVProposer):
     def bind_paged_cache(
         self,
         *,
-        num_blocks: int,
-        block_size: int,
+        storage: KVCacheStorage,
+        kv_cache_config: KVCacheConfig,
         dtype: mx.Dtype,
+        target_max_model_len: int,
     ) -> None:
-        """Allocate the draft KV pool and patch attention. Weights stay put."""
+        """Bind the draft KV views from the target's shared storage.
+
+        The ``draft_layers.*`` group that ``ModelCachePolicy._draft_layer_specs``
+        registered lives in the same vLLM allocation as the target's layers;
+        this resolves its views, group index, and block size, and patches the
+        draft model's attention. Weights stay put.
+        """
         dims = self._dims
         if dims is None:
             raise RuntimeError(
                 "DraftModelProposer.bind_paged_cache() requires build() first"
             )
-        self._block_size = block_size
-        backend = SDPAPagedAttentionRuntime(
-            num_layers=dims.num_layers,
-            num_kv_heads=dims.num_kv_heads,
-            head_dim=dims.head_dim,
-            block_size=block_size,
-            dtype=dtype,
+        layer_names = tuple(
+            f"draft_layers.{layer_idx}.self_attn"
+            for layer_idx in range(dims.num_layers)
         )
-        backend.initialize(num_blocks)
+        backend = SDPAPagedAttentionRuntime(block_size=self._block_size, dtype=dtype)
+        backend.initialize_from_config(kv_cache_config, layer_names, storage=storage)
+        group_indices = backend.kv_scheduler_group_indices()
+        if len(group_indices) != 1:
+            raise NotImplementedError(
+                "draft-model speculative decoding requires all draft layers "
+                "to share one scheduler KV cache group"
+            )
+        self._scheduler_group_index = group_indices[0]
+        self._block_size = backend.kv_group_block_sizes()[0]
+        # The engine may auto-fit the target limit after memory profiling.
+        self._max_model_len = min(self._max_model_len, target_max_model_len)
         n_patched = backend.patch_model(self._model)
         logger.info(
-            "Draft model paged cache bound: %s "
+            "Draft model KV bound to shared storage: %s "
             "(layers=%d, kv_heads=%d, head_dim=%d, patched=%d, "
-            "num_blocks=%d, selective_logits=%s)",
+            "scheduler_group=%d, selective_logits=%s)",
             self._draft_model_name,
             dims.num_layers,
             dims.num_kv_heads,
             dims.head_dim,
             n_patched,
-            num_blocks,
+            self._scheduler_group_index,
             self._selective_logits_supported,
         )
 
@@ -321,19 +338,6 @@ class DraftModelProposer(NoOwnKVProposer):
         if not self._merge_ingest_windows:
             return _INGEST_HEAD_MISMATCH
         return None
-
-    def adopt_scheduler_group(
-        self, group_index: int, target_max_model_len: int
-    ) -> None:
-        """Adopt the scheduler cache group and final target context limit.
-
-        Called from ``ModelCachePolicy._adopt_draft_scheduler_group`` once
-        ``kv_cache_config`` exists -- after ``bind_paged_cache``, since the
-        physical backend is sized before the scheduler has decided groups.
-        """
-        self._scheduler_group_index = group_index
-        # The engine may auto-fit the target limit after memory profiling.
-        self._max_model_len = min(self._max_model_len, target_max_model_len)
 
     def get_stats(self) -> dict[str, int]:
         """Snapshot cumulative request fallbacks and the effective draft limits."""
@@ -396,7 +400,7 @@ class DraftModelProposer(NoOwnKVProposer):
         if self._scheduler_group_index is None:
             raise RuntimeError(
                 "DraftModelProposer.propose() called before "
-                "adopt_scheduler_group() -- initialize_kv_cache() must run "
+                "bind_paged_cache() -- initialize_kv_cache() must run "
                 "before the first speculative decode step"
             )
 
@@ -426,12 +430,6 @@ class DraftModelProposer(NoOwnKVProposer):
         # row that ingested this step, drafting or not.
         for plan in plans:
             self._draft_seq_lens[plan.req_id] = plan.committed_len
-
-        # If K=0 reaches this point, lazy ingest is disabled (currently because
-        # prefix caching is enabled). Keep physical draft KV synchronized with the
-        # scheduler, but do not return draft tokens.
-        if num_speculative_tokens <= 0:
-            return None
 
         drafting_plans = [plan for plan in plans if plan.is_drafting]
         if not drafting_plans:
@@ -892,19 +890,18 @@ def resolve_draft_dims(
     """Resolve the draft model's cache shape from its HF config alone.
 
     Config-only and weight-free, so this can run early in the runner
-    lifecycle (before ``determine_available_memory()``/``get_kv_cache_spec()``)
+    lifecycle (before ``determine_available_memory()``/``get_kv_cache_layer_configs()``)
     to size a scheduler-visible KV-cache group for the draft model, well
     before its MLX weights are actually loaded in ``DraftModelProposer.build``.
 
     Delegates to ``ModelConfig``'s own accessors rather than re-deriving GQA
     head-count and head-size fallbacks from raw ``hf_config`` fields --
     ``get_head_size()``/``get_num_kv_heads()`` already handle those (and the
-    MLA-becomes-MQA case), the same way upstream's own
-    ``SpecDecodeBaseProposer`` reads them off its ``draft_model_config``.
+    MLA-becomes-MQA case).
 
     Raises :class:`NotImplementedError` if the draft model uses sliding-window
-    or hybrid attention.  ``_draft_layer_specs`` unconditionally emits
-    ``FullAttentionSpec`` for every draft layer, so a sliding-window draft
+    or hybrid attention. The cache policy assigns ``FullAttentionManager``
+    to every draft layer, so a sliding-window draft
     would silently get the wrong spec and corrupt KV cache sizing.
     """
     draft_model_config = speculative_config.draft_model_config
@@ -924,7 +921,7 @@ def _require_full_attention_draft(draft_model_config: Any) -> None:
     """Reject draft models that are not plain full-attention transformers.
 
     The scheduler-managed draft KV cache (``_draft_layer_specs``) registers
-    every draft layer as a ``FullAttentionSpec``.  A draft model whose HF
+    every draft layer with ``FullAttentionManager``.  A draft model whose HF
     config declares sliding-window attention or mixed layer types (e.g.
     Gemma4's ``sliding_attention`` / ``full_attention`` hybrid) would be
     silently misrepresented, leading to incorrect KV cache sizing and
@@ -956,6 +953,7 @@ def _require_full_attention_draft(draft_model_config: Any) -> None:
 def _load_draft_model(
     speculative_config: SpeculativeConfig,
     parallel_config: ParallelConfig,
+    hub: HubCache = DEFAULT_HUB_CACHE,
 ) -> tuple[Any, DraftDims]:
     dims = resolve_draft_dims(speculative_config, parallel_config)
     draft_model_config = speculative_config.draft_model_config
@@ -969,7 +967,10 @@ def _load_draft_model(
     )
     with mlx_lm_compatible_model_path(model_path) as compatible_path:
         resolved_path = resolve_mlx_lm_model_path(
-            str(compatible_path), revision=draft_model_config.revision
+            str(compatible_path),
+            revision=draft_model_config.revision,
+            token=hub.token,
+            cache_dir=hub.cache_dir,
         )
         model, _ = mlx_lm_load_model(resolved_path)
 

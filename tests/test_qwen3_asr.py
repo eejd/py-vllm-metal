@@ -3,22 +3,24 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+import re
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
 from unittest.mock import MagicMock
 
 import mlx.core as mx
 import numpy as np
 import pytest
 from transformers import WhisperFeatureExtractor
-from vllm.v1.sample.sampler import Sampler
+from vllm.sampling_params import SamplingParams
 
 from vllm_metal.stt.audio import load_audio
 from vllm_metal.stt.detection import is_stt_model
 from vllm_metal.stt.loader import load_model
+from vllm_metal.stt.qwen3_asr.adapter import Qwen3ASRRuntimeAdapter
 from vllm_metal.stt.qwen3_asr.config import (
     Qwen3ASRAudioConfig,
     Qwen3ASRConfig,
@@ -33,56 +35,111 @@ from vllm_metal.stt.qwen3_asr.model import (
 )
 from vllm_metal.stt.qwen3_asr.transcriber import Qwen3ASRTranscriber
 from vllm_metal.stt.sampling import STTSampling
+from vllm_metal.v1.sampling import Sampler
+
+# Qwen/Qwen3-ASR-1.7B's config.json, reduced to what the config parsers read.
+# Its sizes differ from the MLX config defaults, which follow the 0.6B checkpoint.
+_QWEN3_ASR_17B = {
+    "model_type": "qwen3_asr",
+    "thinker_config": {
+        "model_type": "qwen3_asr",
+        "audio_token_id": 151676,
+        "audio_config": {
+            "model_type": "qwen3_asr_audio_encoder",
+            "num_mel_bins": 128,
+            "d_model": 1024,
+            "encoder_layers": 24,
+            "encoder_attention_heads": 16,
+            "encoder_ffn_dim": 4096,
+            "downsample_hidden_size": 480,
+            "output_dim": 2048,
+            "max_source_positions": 1500,
+            "n_window": 50,
+            "n_window_infer": 800,
+            "activation_function": "gelu",
+        },
+        "text_config": {
+            "model_type": "qwen3",
+            "hidden_size": 2048,
+            "num_hidden_layers": 28,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "intermediate_size": 6144,
+            "vocab_size": 151936,
+            "rms_norm_eps": 1e-06,
+            "rope_scaling": {
+                "interleaved": True,
+                "mrope_interleaved": True,
+                "mrope_section": [24, 20, 20],
+                "rope_type": "default",
+                "type": "default",
+            },
+            "rope_theta": 1000000,
+            "tie_word_embeddings": True,
+            "eos_token_id": None,
+        },
+    },
+}
 
 
-class TestQwen3ASRConfigAdaptation:
-    """Tests for adapting the upstream config into the local MLX config."""
+class TestQwen3ASRConfigFromDict:
+    """Tests for building the local MLX config from config.json."""
 
-    def test_from_vllm_config_keeps_local_eos_default_when_upstream_omits_it(
-        self,
-    ) -> None:
-        upstream_config = SimpleNamespace(
-            thinker_config=SimpleNamespace(
-                audio_config=SimpleNamespace(
-                    d_model=896,
-                    num_mel_bins=128,
-                    encoder_layers=18,
-                    encoder_attention_heads=14,
-                    encoder_ffn_dim=3584,
-                    downsample_hidden_size=480,
-                    output_dim=1024,
-                    max_source_positions=1500,
-                    n_window=50,
-                    n_window_infer=800,
-                    activation_function="gelu",
-                ),
-                text_config=SimpleNamespace(
-                    hidden_size=1024,
-                    num_hidden_layers=28,
-                    num_attention_heads=16,
-                    num_key_value_heads=8,
-                    head_dim=128,
-                    intermediate_size=3072,
-                    vocab_size=151936,
-                    rms_norm_eps=1e-6,
-                    rope_theta=1000000.0,
-                    rope_scaling={
-                        "mrope_section": [24, 20, 20],
-                        "mrope_interleaved": True,
-                    },
-                    tie_word_embeddings=True,
-                ),
-                audio_token_id=151676,
-            )
+    def test_original_checkpoint_values_reach_the_mlx_config(self) -> None:
+        config = Qwen3ASRConfig.from_dict(_QWEN3_ASR_17B)
+
+        text_config = dataclasses.replace(config.text_config, rope_scaling=None)
+        assert config.audio_config == Qwen3ASRAudioConfig(
+            num_mel_bins=128,
+            d_model=1024,
+            encoder_layers=24,
+            encoder_attention_heads=16,
+            encoder_ffn_dim=4096,
+            downsample_hidden_size=480,
+            output_dim=2048,
+            max_source_positions=1500,
+            n_window=50,
+            n_window_infer=800,
+            activation_function="gelu",
         )
-        config = Qwen3ASRConfig._from_vllm_config(cast(Any, upstream_config))
+        assert text_config == Qwen3ASRTextConfig(
+            hidden_size=2048,
+            num_hidden_layers=28,
+            num_attention_heads=16,
+            num_key_value_heads=8,
+            head_dim=128,
+            intermediate_size=6144,
+            vocab_size=151936,
+            rms_norm_eps=1e-06,
+            rope_theta=1000000,
+            tie_word_embeddings=True,
+        )
+        assert config.text_config.rope_scaling["mrope_section"] == [24, 20, 20]
 
-        assert config.audio_token_id == 151676
-        assert config.eos_token_id == 151643
-        assert config.text_config.rope_scaling == {
-            "mrope_section": [24, 20, 20],
-            "mrope_interleaved": True,
+    def test_null_text_eos_keeps_the_local_eos_default(self) -> None:
+        config = Qwen3ASRConfig.from_dict(_QWEN3_ASR_17B)
+
+        assert config.eos_token_id == Qwen3ASRConfig.eos_token_id
+
+    def test_transformers_format_checkpoint_is_rejected(self) -> None:
+        # Qwen/Qwen3-ASR-0.6B-hf keeps its configs at the top level.
+        transformers_format = {
+            "model_type": "qwen3_asr",
+            "audio_config": {"model_type": "qwen3_asr_encoder"},
+            "text_config": {"model_type": "qwen3"},
         }
+
+        with pytest.raises(
+            ValueError,
+            match=re.escape(
+                "vllm-metal does not support Transformers-format Qwen3-ASR "
+                "checkpoints such as Qwen/Qwen3-ASR-0.6B-hf: the MLX model loads the "
+                "original checkpoint layout. Use an original checkpoint such as "
+                "Qwen/Qwen3-ASR-0.6B."
+            ),
+        ):
+            Qwen3ASRConfig.from_dict(transformers_format)
 
 
 class TestCNNOutputLengths:
@@ -98,24 +155,6 @@ class TestCNNOutputLengths:
         assert Qwen3ASRAudioConfig.cnn_output_length(2) == 1
         # 3 -> 2 -> 1 -> 1 after 3x stride-2
         assert Qwen3ASRAudioConfig.cnn_output_length(3) == 1
-
-    def test_feat_extract_full_chunks(self) -> None:
-        """Full chunks of 100 frames each produce 13 frames per chunk."""
-        cfg = Qwen3ASRAudioConfig()
-        assert cfg.feat_extract_output_length(100) == 13
-        assert cfg.feat_extract_output_length(200) == 26
-        assert cfg.feat_extract_output_length(300) == 39
-
-    def test_feat_extract_with_remainder(self) -> None:
-        """Partial chunk adds its CNN output to full chunks."""
-        # 150 = 1 full chunk (13) + 50 remainder
-        cfg = Qwen3ASRAudioConfig()
-        remainder_out = Qwen3ASRAudioConfig.cnn_output_length(50)
-        assert cfg.feat_extract_output_length(150) == 13 + remainder_out
-
-    def test_feat_extract_3000_frames(self) -> None:
-        """30 seconds at 16kHz/hop160 = 3000 frames → 30 * 13 = 390."""
-        assert Qwen3ASRAudioConfig().feat_extract_output_length(3000) == 390
 
 
 class TestAudioEncoderShapes:
@@ -497,44 +536,65 @@ class TestGreedyDecodeStopping:
         assert tokens == prefix
         assert model.decode_step.call_count == len(prefix)
 
+    def test_forced_language_prompt_starts_transcript_budget(self) -> None:
+        """An <asr_text> already in the prompt must start the transcript count.
 
-class TestPostProcessOutput:
-    """Tests for Qwen3ASRTranscriber.post_process_output."""
+        Upstream Qwen3-ASR appends ``language {lang}<asr_text>`` to the prompt
+        when a language is forced, so the tag is never generated in the decode
+        loop. The transcript budget must still apply from the first generated
+        token, otherwise the loop decodes past the request's max_tokens.
+        """
+        model = MagicMock()
+        model.config.eos_token_id = 2
+        logits = [mx.eye(10)[None, token : token + 1] for token in [7, 9, 2]]
+        model.prefill.return_value = (logits[0], None)
+        model.decode_step.side_effect = [(row, None) for row in logits[1:]]
+        transcriber = Qwen3ASRTranscriber(
+            model,
+            tokenizer=SimpleNamespace(
+                eos_token_id=3, encode=lambda *_args, **_kwargs: [8]
+            ),
+        )
+        sampling = STTSampling.from_request(
+            SamplingParams(temperature=0, max_tokens=1), Sampler()
+        )
 
-    def test_strips_asr_text_tag(self) -> None:
-        text = "language english<asr_text>Hello world"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
+        # Token 8 is <asr_text>; it is already in the forced-language prompt.
+        tokens = transcriber.decode_tokens(mx.zeros((1, 4)), [1, 8], sampling)
 
-    def test_no_tag_passthrough(self) -> None:
-        text = "Hello world"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
+        assert tokens == [7]
+        assert model.decode_step.call_count == 0
 
-    def test_empty_string(self) -> None:
-        assert Qwen3ASRTranscriber.post_process_output("") == ""
+    def test_earlier_asr_text_tag_does_not_start_transcript_budget(self) -> None:
+        """Only a trailing <asr_text> starts the budget, not one in context.
 
+        Automatic-language prompts may contain the tag earlier without ending
+        in it; those requests still generate a language prefix before the tag,
+        and that prefix must stay outside the transcript budget.
+        """
+        model = MagicMock()
+        model.config.eos_token_id = 2
+        # Generated sequence: language prefix (5), <asr_text> (8), transcript
+        # (7, 9), EOS (2). Budget is 1, so counting must begin at the generated
+        # tag rather than at the first token.
+        logits = [mx.eye(10)[None, token : token + 1] for token in [5, 8, 7, 9, 2]]
+        model.prefill.return_value = (logits[0], None)
+        model.decode_step.side_effect = [(row, None) for row in logits[1:]]
+        transcriber = Qwen3ASRTranscriber(
+            model,
+            tokenizer=SimpleNamespace(
+                eos_token_id=3, encode=lambda *_args, **_kwargs: [8]
+            ),
+        )
+        sampling = STTSampling.from_request(
+            SamplingParams(temperature=0, max_tokens=1), Sampler()
+        )
 
-class TestPostProcessOutputTruncation:
-    """Tests for special token truncation in post_process_output."""
+        # Tag 8 is present but not the last prompt token.
+        tokens = transcriber.decode_tokens(mx.zeros((1, 4)), [1, 8, 9], sampling)
 
-    def test_truncates_at_im_end(self) -> None:
-        text = "language english<asr_text>Hello world<|im_end|>"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_truncates_at_endoftext(self) -> None:
-        text = "language english<asr_text>Hello world<|endoftext|>"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_truncates_at_im_start(self) -> None:
-        text = "language english<asr_text>Hello world<|im_start|>system"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_multiple_asr_text_uses_last(self) -> None:
-        text = "language english<asr_text>wrong<asr_text>Hello world<|im_end|>"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
-
-    def test_strips_whitespace(self) -> None:
-        text = "language english<asr_text>  Hello world  <|im_end|>"
-        assert Qwen3ASRTranscriber.post_process_output(text) == "Hello world"
+        assert tokens == [5, 8, 7]
+        assert model.decode_step.call_count == 2
 
 
 class TestConfigDetection:
@@ -571,37 +631,34 @@ class TestModelLoad:
     def test_encode_dummy_mel(self) -> None:
         """Should encode a dummy mel spectrogram."""
         model = load_model(self._MODEL_PATH)
-        mel = mx.random.normal((128, 300))
+        audio_config = model.config.audio_config
+        chunk_size = audio_config.n_window * 2
+        num_chunks = 3
+        mel = mx.zeros((audio_config.num_mel_bins, num_chunks * chunk_size))
+
         embeddings = model.encode(mel)
         mx.eval(embeddings)
-        expected = model.config.audio_config.feat_extract_output_length(300)
-        assert embeddings.shape == (expected, 1024)
+
+        expected_frames = num_chunks * audio_config.cnn_output_length(chunk_size)
+        assert embeddings.shape == (expected_frames, audio_config.output_dim)
 
     def test_greedy_decode(self) -> None:
-        """Should encode + decode a real audio file using WhisperFeatureExtractor."""
+        """Transcribe a real audio file through the runtime adapter."""
         audio_path = os.environ.get("QWEN3_ASR_AUDIO_PATH")
         if not audio_path or not Path(audio_path).exists():
             pytest.skip("QWEN3_ASR_AUDIO_PATH not set or file not found")
 
         model = load_model(self._MODEL_PATH)
-        transcriber = Qwen3ASRTranscriber(model, model_path=self._MODEL_PATH)
-
-        # Use WhisperFeatureExtractor (same as real pipeline)
+        adapter = Qwen3ASRRuntimeAdapter(model, model_path=self._MODEL_PATH)
         feature_extractor = WhisperFeatureExtractor(
-            feature_size=128, sampling_rate=16000
+            feature_size=model.config.audio_config.num_mel_bins, sampling_rate=16000
         )
         audio = load_audio(audio_path)
         audio_np = np.array(audio.tolist(), dtype=np.float32)
         features = feature_extractor(audio_np, sampling_rate=16000, return_tensors="np")
-        mel = mx.array(features["input_features"][0])  # (128, time)
-
-        # Encode
-        audio_emb = model.encode(mel)
-        mx.eval(audio_emb)
-
-        # Build prompt
-        n_audio = audio_emb.shape[0]
-        tokenizer = transcriber.tokenizer
+        audio_embeddings = adapter.extract_audio_features(features["input_features"])
+        num_audio_tokens = audio_embeddings.shape[0]
+        tokenizer = adapter.transcriber.tokenizer
         audio_start_token_id = tokenizer.convert_tokens_to_ids(
             tokenizer.audio_bos_token
         )
@@ -611,7 +668,7 @@ class TestModelLoad:
             tokenizer.encode("<|im_start|>", add_special_tokens=False)
             + tokenizer.encode("user\n", add_special_tokens=False)
             + [audio_start_token_id]
-            + [audio_token_id] * n_audio
+            + [audio_token_id] * num_audio_tokens
             + [audio_end_token_id]
             + tokenizer.encode("\n", add_special_tokens=False)
             + tokenizer.encode("<|im_end|>", add_special_tokens=False)
@@ -620,15 +677,11 @@ class TestModelLoad:
             + tokenizer.encode("assistant\n", add_special_tokens=False)
         )
 
-        # Decode
-        tokens = transcriber.decode_tokens(
-            audio_emb, prompt, STTSampling.from_request(None, Sampler()), max_tokens=100
+        sampling = STTSampling.from_request(
+            SamplingParams(temperature=0.0, max_tokens=100), Sampler()
         )
-        assert isinstance(tokens, list)
-        assert len(tokens) > 0
+        transcript_tokens = adapter.decode_tokens(audio_embeddings, prompt, sampling)
 
-        # Decode to text
-        text = transcriber.tokenizer.decode(tokens, skip_special_tokens=True)
-        text = Qwen3ASRTranscriber.post_process_output(text)
-        assert isinstance(text, str)
-        assert len(text) > 0
+        assert transcript_tokens[-1] == adapter.eot_token
+        transcript = tokenizer.decode(transcript_tokens[:-1], skip_special_tokens=True)
+        assert transcript.strip()

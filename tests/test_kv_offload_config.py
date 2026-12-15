@@ -12,11 +12,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import AuxOutputConfig
+from vllm.config import AuxOutputConfig, CacheConfig, LoadConfig, SchedulerConfig
 
 from vllm_metal.config import reset_config
 from vllm_metal.platform import MetalPlatform
-from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY  # noqa: E402
+from vllm_metal.v1.kv_offload.config import (  # noqa: E402
+    AUTO_POOL_KEY,
+    configure_kv_offloading,
+)
 
 _CONFIG_LOGGER = "vllm_metal.v1.kv_offload.config"
 
@@ -34,14 +37,18 @@ def _explicit_gloo_interface(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _base_config(**cache_overrides) -> SimpleNamespace:
     cache_config = SimpleNamespace(
-        block_size=None,
+        # What vLLM fills for an unset --block-size before the platform hook.
+        block_size=CacheConfig.DEFAULT_BLOCK_SIZE,
+        user_specified_block_size=False,
+        mamba_block_size=None,
+        num_gpu_blocks=None,
         enable_prefix_caching=False,
         kv_offloading_size=None,
         kv_offloading_backend="native",
         prefix_caching_hash_algo="sha256",
         cache_dtype="auto",
         # Read by _pick_mb_buffer_default (#637).
-        gpu_memory_utilization=0.9,
+        resolved_gpu_memory_utilization=0.9,
         # Populated by --kv-cache-dtype turboquant_*; Metal rejects it up
         # front (TurboQuant runs off --additional-config).
         kv_cache_dtype_skip_layers=[],
@@ -59,6 +66,7 @@ def _base_config(**cache_overrides) -> SimpleNamespace:
             disable_custom_all_reduce=False,
         ),
         cache_config=cache_config,
+        load_config=LoadConfig(),
         speculative_config=None,
         model_config=SimpleNamespace(
             model="test-model",
@@ -68,13 +76,16 @@ def _base_config(**cache_overrides) -> SimpleNamespace:
             max_model_len=4096,
             multimodal_config=None,
             hf_config=SimpleNamespace(model_type="qwen3"),
+            hf_text_config=SimpleNamespace(model_type="qwen3"),
             is_hybrid=False,
             runner_type="generate",
             use_mla=False,
             quantization=None,
             enable_sleep_mode=False,
         ),
-        scheduler_config=SimpleNamespace(
+        scheduler_config=SchedulerConfig(
+            max_model_len=4096,
+            is_encoder_decoder=False,
             async_scheduling=False,
             enable_chunked_prefill=True,
             max_num_batched_tokens=2048,
@@ -101,7 +112,7 @@ def _offline_platform(monkeypatch: pytest.MonkeyPatch):
     )
     monkeypatch.setattr(
         "vllm_metal.stt.detection.is_stt_model",
-        lambda _model, *, revision: False,
+        lambda _model, *, revision, hub: False,
     )
     # Below the MLX_MAX_MB_PER_BUFFER threshold, so the hook leaves the
     # environment alone on any host.
@@ -158,7 +169,7 @@ def test_block_drafting_rejects_kv_offloading(method, prefix_caching, source):
         kv_offloading_size=1.0 if source == "size" else None,
     )
     vllm_config.speculative_config = SimpleNamespace(
-        method=method, use_heterogeneous_vocab=False, num_speculative_tokens=3
+        method=method, custom_method=None, num_speculative_tokens=3
     )
     if source not in (None, "size"):
         vllm_config.kv_transfer_config = SimpleNamespace(
@@ -322,12 +333,21 @@ def test_lmcache_backend_rejected() -> None:
 
 
 def test_validate_metal_support_guards() -> None:
-    """Only a single full-attention group reaches the offload path."""
+    """Dense attention and full attention with aligned GDN reach offload."""
     import torch
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+        SlidingWindowManager,
+    )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
+        HiddenStateCacheSpec,
+        KVCacheConfig,
+        KVCacheGroup,
+        MambaSpec,
         MLAAttentionSpec,
-        SlidingWindowSpec,
     )
 
     from vllm_metal.v1.kv_offload.connector import validate_metal_support
@@ -338,19 +358,63 @@ def test_validate_metal_support_guards() -> None:
         "head_size": 64,
         "dtype": torch.float16,
     }
-    full = FullAttentionSpec(**dims)
+    full = AttentionSpec(**dims)
 
-    def check(spec, layer_names=("layer0",)):
-        group = SimpleNamespace(kv_cache_spec=spec, layer_names=layer_names)
+    def check(spec, layer_names=("layer0",), manager=None):
+        group = KVCacheGroup.from_layers(
+            {
+                name: (manager or FullAttentionManager.layer_config(spec))
+                for name in layer_names
+            }
+        )
         validate_metal_support(SimpleNamespace(kv_cache_groups=[group]))
 
-    with pytest.raises(NotImplementedError, match="2 groups"):
-        group = SimpleNamespace(kv_cache_spec=full, layer_names=("layer0",))
-        validate_metal_support(SimpleNamespace(kv_cache_groups=[group, group]))
-    with pytest.raises(NotImplementedError, match="SlidingWindowSpec"):
-        check(SlidingWindowSpec(**dims, sliding_window=128))
-    with pytest.raises(NotImplementedError, match="MLAAttentionSpec"):
-        check(MLAAttentionSpec(**dims))
+    attention = KVCacheGroup.from_layers(
+        {"attention": FullAttentionManager.layer_config(full)}
+    )
+    gdn = MambaSpec(
+        block_size=16,
+        shapes=((2, 16), (4, 16, 16)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    state = KVCacheGroup.from_layers(
+        {"state": MambaManager.layer_config(gdn, enable_prefix_caching=True)}
+    )
+    validate_metal_support(KVCacheConfig(2, [], [attention, state]))
+    # Without prefix caching a Mamba page is a mutable per-request slot,
+    # not a checkpoint that can be restored by its prefix hash.
+    uncheckpointed = KVCacheGroup.from_layers(
+        {"state": MambaManager.layer_config(gdn, enable_prefix_caching=False)}
+    )
+    with pytest.raises(NotImplementedError, match="aligned GDN"):
+        validate_metal_support(KVCacheConfig(2, [], [attention, uncheckpointed]))
+    with pytest.raises(NotImplementedError, match="aligned GDN"):
+        validate_metal_support(KVCacheConfig(2, [], [attention, attention]))
+    with pytest.raises(NotImplementedError, match="aligned GDN"):
+        validate_metal_support(
+            KVCacheConfig(
+                2,
+                [],
+                [
+                    attention,
+                    KVCacheGroup.from_layers(
+                        {
+                            "state": MambaManager.layer_config(
+                                gdn, enable_prefix_caching=True
+                            )
+                        },
+                        enable_kv_transfer=False,
+                    ),
+                ],
+            )
+        )
+    with pytest.raises(NotImplementedError, match="SlidingWindowManager"):
+        check(full, manager=SlidingWindowManager.layer_config(full, sliding_window=128))
+    # MLA keeps one latent head per token and offloads like full attention.
+    check(MLAAttentionSpec(**{**dims, "num_kv_heads": 1}))
+    with pytest.raises(NotImplementedError, match="HiddenStateCacheSpec"):
+        check(HiddenStateCacheSpec(**{**dims, "num_kv_heads": 1}))
     # Draft-model spec decode shares the full-attention group; point the user
     # at the flag.
     with pytest.raises(NotImplementedError, match="--speculative-config"):
@@ -420,7 +484,7 @@ def test_tier_events_without_global_events_are_accepted() -> None:
     assert tier["enable_kv_events"] is True
 
 
-def test_pooling_and_mla_rejected_at_config_time() -> None:
+def test_pooling_rejected_at_config_time() -> None:
     """Shapes the offload path does not serve fail before the weights load,
     not at KV cache registration after them."""
     vllm_config = _base_config(kv_offloading_size=1.0)
@@ -428,10 +492,38 @@ def test_pooling_and_mla_rejected_at_config_time() -> None:
     with pytest.raises(NotImplementedError, match="pooling"):
         MetalPlatform.check_and_update_config(vllm_config)
 
+
+@pytest.mark.parametrize(
+    ("model_type", "state_family"),
+    [
+        ("lfm2", "shortconv"),
+        ("granitemoehybrid", "granite"),
+        ("nemotron_h", "nemotron_h"),
+    ],
+)
+def test_non_gdn_hybrid_offloading_fails_before_prefix_cache_validation(
+    model_type: str, state_family: str
+) -> None:
+    vllm_config = _base_config(kv_offloading_size=1.0)
+    vllm_config.model_config.is_hybrid = True
+    vllm_config.model_config.hf_text_config.model_type = model_type
+    with pytest.raises(NotImplementedError, match=state_family):
+        configure_kv_offloading(vllm_config)
+
+
+def test_gdn_hybrid_offloading_requires_prefix_caching() -> None:
+    vllm_config = _base_config(kv_offloading_size=1.0)
+    vllm_config.model_config.is_hybrid = True
+    vllm_config.model_config.hf_text_config.model_type = "qwen3_5"
+    with pytest.raises(NotImplementedError, match="--enable-prefix-caching"):
+        configure_kv_offloading(vllm_config)
+
+
+def test_mla_accepted_at_config_time() -> None:
     vllm_config = _base_config(kv_offloading_size=1.0)
     vllm_config.model_config.use_mla = True
-    with pytest.raises(NotImplementedError, match="MLA"):
-        MetalPlatform.check_and_update_config(vllm_config)
+    MetalPlatform.check_and_update_config(vllm_config)
+    assert vllm_config.kv_transfer_config.kv_connector == "MetalOffloadingConnector"
 
 
 def _tiered(kv_offloading_size: float = 1.0) -> SimpleNamespace:
@@ -586,6 +678,63 @@ def test_default_pool_rounds_the_request_up_to_whole_blocks() -> None:
 
     extra = vllm_config.kv_transfer_config.kv_connector_extra_config
     assert extra["cpu_bytes_to_use"] == 2 * 2 * 4112 * 2
+
+
+@pytest.mark.parametrize("use_mla", [False, True])
+def test_default_pool_for_mla_holds_one_latent_row_per_token(use_mla: bool) -> None:
+    """Metal runs MLA whenever the checkpoint has kv_lora_rank. vLLM 0.32
+    reports MiniCPM3 as use_mla=False, with 40 KV heads of 32, which would
+    size the pool 8.9x too big."""
+    vllm_config = _base_config()
+    vllm_config.model_config.use_mla = use_mla
+    vllm_config.model_config.hf_text_config = SimpleNamespace(
+        model_type="minicpm3", kv_lora_rank=256, qk_rope_head_dim=32
+    )
+    vllm_config.kv_transfer_config = _metal_connector_without_size()
+    _uniform_model(vllm_config, layers=62, kv_heads=40, head_size=32)
+
+    MetalPlatform.check_and_update_config(vllm_config)
+
+    extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+    # layers * (kv_lora_rank + qk_rope_head_dim) * fp16, two 4096-token requests.
+    assert extra["cpu_bytes_to_use"] == 62 * 288 * 2 * 4096 * 2 == 292_552_704
+
+
+def test_default_pool_for_mla_without_rope_dim_uses_the_runtime_default() -> None:
+    vllm_config = _base_config()
+    vllm_config.model_config.hf_text_config = SimpleNamespace(
+        model_type="deepseek_v2", kv_lora_rank=512
+    )
+    vllm_config.kv_transfer_config = _metal_connector_without_size()
+    _uniform_model(vllm_config, layers=2, kv_heads=1, head_size=576)
+    vllm_config.model_config.dtype = torch.float32
+
+    MetalPlatform.check_and_update_config(vllm_config)
+
+    extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+    # layers * (kv_lora_rank + default rope 64) * fp32, two 4096-token requests.
+    assert extra["cpu_bytes_to_use"] == 2 * 576 * 4 * 4096 * 2
+
+
+def test_default_pool_for_null_kv_lora_rank_holds_k_and_v() -> None:
+    vllm_config = _base_config()
+    vllm_config.model_config.hf_text_config = SimpleNamespace(
+        model_type="qwen3", kv_lora_rank=None
+    )
+    vllm_config.kv_transfer_config = _metal_connector_without_size()
+    _uniform_model(vllm_config, layers=2, kv_heads=4, head_size=64)
+
+    MetalPlatform.check_and_update_config(vllm_config)
+
+    extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+    assert extra["cpu_bytes_to_use"] == 2 * 2 * 4 * 64 * 2 * 4096 * 2
+
+
+def test_mla_pool_rope_default_matches_the_runtime() -> None:
+    from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
+    from vllm_metal.v1.kv_offload import config
+
+    assert config._MLA_DEFAULT_QK_ROPE_HEAD_DIM == MLA_DEFAULT_QK_ROPE_HEAD_DIM
 
 
 def test_explicit_pool_bytes_in_the_connector_config_are_kept() -> None:

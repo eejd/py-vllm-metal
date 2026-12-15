@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MPS request mapping, cache sizing and normalization parity."""
 
+import mmap
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -9,11 +10,15 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+from vllm.v1.token_buffer import TokenBuffer
 from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.sample import sampler, states
 from vllm.v1.worker.gpu.states import RequestState
 
-from vllm_metal.pytorch_backend.bindings import install
+from vllm_metal.pytorch_backend.bindings import install, register_kernel_overrides
 from vllm_metal.pytorch_backend.input_ops import post_update
+from vllm_metal.pytorch_backend.sampling import apply_top_k_top_p
 
 pytestmark = pytest.mark.skipif(
     not torch.backends.mps.is_available(), reason="MPS required"
@@ -118,6 +123,19 @@ def test_gather_clears_rows_left_by_larger_batch():
 
     assert view.tolist() == [[3, 3, 3]]
     assert tables.input_block_tables[0][1:].count_nonzero().item() == 0
+
+
+def test_token_buffer_prompts_reach_request_state(state):
+    # The scheduler admits prompts as TokenBuffers, which vLLM stages by reference.
+    state.add_request("a", 3, TokenBuffer([5, 6, 7]), 1, 4)
+    state.add_request("b", 2, TokenBuffer([8, 9]), 0, 4)
+    slots = [state.req_id_to_index[req_id] for req_id in ("a", "b")]
+
+    state.apply_staged_writes()
+
+    assert state.all_token_ids.gpu[slots, :3].tolist() == [[5, 6, 7], [8, 9, 0]]
+    assert state.total_len.gpu[slots].tolist() == [3, 2]
+    assert state.num_computed_tokens.gpu[slots].tolist() == [1, 0]
 
 
 def test_post_update_stores_drafts_by_request_slot(state):
@@ -237,6 +255,7 @@ BUFFER_LIMITS = pytest.mark.parametrize(
         ("OPTConfig", {"hidden_size": 64, "ffn_dim": 192}, 192),
         ("GPT2Config", {"n_embd": 64, "n_inner": 192}, 192),
         ("GPT2Config", {"n_embd": 64}, 256),
+        ("WhisperConfig", {"d_model": 64, "decoder_ffn_dim": 192}, 192),
         ("PretrainedConfig", {"hidden_size": 64}, None),
     ],
 )
@@ -248,7 +267,7 @@ def test_cache_budget_handles_model_dimensions(mps_memory, config_name, fields, 
     hf = getattr(transformers, config_name)(**fields)
     worker = SimpleNamespace(
         cache_config=SimpleNamespace(
-            kv_cache_memory_bytes=None, gpu_memory_utilization=0.5
+            kv_cache_memory_bytes=None, resolved_gpu_memory_utilization=0.5
         ),
         model_config=SimpleNamespace(
             hf_text_config=hf, get_hidden_size=lambda: hf.hidden_size
@@ -277,7 +296,7 @@ def test_cache_budget_fits_one_metal_buffer(mps_memory, limit, largest):
     hf = transformers.Qwen3Config(hidden_size=64, intermediate_size=192)
     worker = SimpleNamespace(
         cache_config=SimpleNamespace(
-            kv_cache_memory_bytes=None, gpu_memory_utilization=0.9
+            kv_cache_memory_bytes=None, resolved_gpu_memory_utilization=0.9
         ),
         model_config=SimpleNamespace(hf_text_config=hf, get_hidden_size=lambda: 64),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
@@ -430,7 +449,7 @@ def test_residual_rms_norm_retains_native_fallback(case):
         )
 
 
-def test_shortconv_checkpoint_survives_resume():
+def test_shortconv_checkpoint_survives_resume(hybrid_state):
     from vllm_metal.pytorch_backend.input_ops import preprocess_state
     from vllm_metal.pytorch_backend.runner import MPSKVBlockZeroer
 
@@ -438,17 +457,14 @@ def test_shortconv_checkpoint_survives_resume():
     cache = torch.arange(12, dtype=torch.float16, device=device).reshape(3, 2, 2)
     checkpoint = cache[2].clone()
     zeroer = MPSKVBlockZeroer([cache.flatten()], num_blocks=3)
-    spec = SimpleNamespace(block_size=4)
     config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["conv"])])
     context = SimpleNamespace(
         static_forward_context={"conv": SimpleNamespace(kv_cache=[cache])}
     )
-    state = SimpleNamespace(
-        _align_mode=True,
-        _mamba_state_idx_gpu=torch.tensor([-1, 0], device=device, dtype=torch.int32),
-        _get_mamba_group_info=lambda _: ([0], spec),
-        vllm_config=SimpleNamespace(compilation_config=context),
-    )
+    state = hybrid_state
+    state._mamba_state_idx_gpu.copy_(torch.tensor([-1, 0], device=device))
+    state._mamba_ctx = SimpleNamespace(mamba_group_ids=[0], block_size=4)
+    state.vllm_config.compilation_config = context
     batch = SimpleNamespace(
         num_reqs=1,
         idx_mapping=torch.tensor([1], device=device, dtype=torch.int32),
@@ -500,6 +516,86 @@ def test_mps_logprobs(num_logprobs):
     torch.testing.assert_close(
         actual.logprobs[:, 1:].cpu(), expected.topk(num_logprobs, -1).values
     )
+
+
+def test_prompt_logprobs_match_cpu_reference(run_in_spawn_process, monkeypatch):
+    monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "0")
+    run_in_spawn_process(_check_prompt_logprobs)
+
+
+def _check_prompt_logprobs():
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
+
+    from vllm_metal.platform import MetalPlatform
+
+    MetalPlatform.register_triton_kernel_overrides()
+    install()
+    device = torch.device("mps")
+    worker = PromptLogprobsWorker(4, device)
+    prompt_lens = np.array([8, 4, 150, 4])
+    for req_id, slot, k in (("b", 0, 0), ("c", 1, None), ("a", 2, 2), ("d", 3, 1)):
+        worker.add_request(req_id, slot, SamplingParams(prompt_logprobs=k))
+    torch.manual_seed(0)
+    all_ids = torch.randint(0, 32, (4, 160), dtype=torch.int32, device=device)
+    computed = torch.zeros(4, dtype=torch.int32, device=device)
+    chunk_rows = []
+
+    def logits_fn(hidden_states):
+        chunk_rows.append(hidden_states.shape[0])
+        return hidden_states
+
+    def step(req_ids, slots, done, scheduled):
+        slots_np = np.array(slots)
+        cu_np = np.concatenate([[0], np.cumsum(scheduled)]).astype(np.int32)
+        logits = torch.randn(int(cu_np[-1]), 32, device=device)
+        batch = SimpleNamespace(
+            req_ids=req_ids,
+            idx_mapping=torch.tensor(slots_np, dtype=torch.int32, device=device),
+            idx_mapping_np=slots_np,
+            num_tokens=int(cu_np[-1]),
+            query_start_loc=torch.tensor(cu_np, device=device),
+            query_start_loc_np=cu_np,
+            num_computed_prefill_tokens_np=np.array(done),
+            num_scheduled_tokens=np.array(scheduled),
+            prefill_len_np=prompt_lens[slots_np],
+        )
+        computed[batch.idx_mapping.long()] = torch.tensor(
+            done, dtype=torch.int32, device=device
+        )
+        out = worker.compute_prompt_logprobs(
+            logits_fn, logits, batch, all_ids, computed, prompt_lens
+        )
+        return out, logits.cpu().log_softmax(-1), cu_np
+
+    # Slots out of batch order; "b" spans both steps and "d" is decoding.
+    first, first_expected, first_cu = step(
+        ["a", "b", "c", "d"], [2, 0, 1, 3], [0, 0, 0, 9], [150, 5, 4, 1]
+    )
+    second, second_expected, _ = step(["b"], [0], [5], [3])
+    assert sorted(first) == ["a"] and sorted(second) == ["b"]
+    assert chunk_rows == [128, 32, 3]
+    ids = all_ids.cpu().long()
+    cases = (
+        (first["a"], first_expected[:149], ids[2, 1:150], 2),
+        (
+            second["b"],
+            torch.cat([first_expected[first_cu[1] : first_cu[2]], second_expected[:2]]),
+            ids[0, 1:8],
+            0,
+        ),
+    )
+    for actual, expected, targets, k in cases:
+        expected_target = expected.gather(-1, targets[:, None])
+        assert actual.logprob_token_ids.shape == (len(targets), k + 1)
+        assert actual.logprob_token_ids[:, 0].tolist() == targets.tolist()
+        torch.testing.assert_close(actual.logprobs[:, 0].cpu(), expected_target[:, 0])
+        torch.testing.assert_close(
+            actual.logprobs[:, 1:].cpu(), expected.topk(k, -1).values
+        )
+        ranks = (expected >= expected_target).sum(-1)
+        assert actual.selected_token_ranks.tolist() == ranks.tolist()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -645,6 +741,53 @@ def _check_chunked_verification(logprobs):
         assert chunked_scores.cu_num_generated_tokens == scores.cu_num_generated_tokens
 
 
+def test_eagle3_draft_decode_inputs_run_on_mps(run_in_spawn_process):
+    run_in_spawn_process(_check_eagle3_draft_decode_inputs)
+
+
+def _check_eagle3_draft_decode_inputs():
+    from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
+
+    from vllm_metal.pytorch_backend.bindings import register_kernel_overrides
+
+    register_kernel_overrides()
+    device = torch.device("mps")
+    buffers = SimpleNamespace(
+        input_ids=torch.zeros(4, dtype=torch.int32, device=device),
+        positions=torch.tensor([5, 9, 7, 7], device=device),
+        query_start_loc=torch.full((5,), 7, dtype=torch.int32, device=device),
+        seq_lens=torch.full((4,), 7, dtype=torch.int32, device=device),
+    )
+    speculator = SimpleNamespace(
+        draft_tokens=torch.tensor([[11, 0], [12, 0], [0, 0], [0, 0]], device=device),
+        input_buffers=buffers,
+        sample_src_positions=torch.tensor([3, 4, 0, 0], device=device),
+        max_model_len=10,
+        max_num_reqs=4,
+        advance_draft_positions=True,
+    )
+    batch = SimpleNamespace(
+        seq_lens=torch.tensor([6, 10, 0, 0], dtype=torch.int32, device=device)
+    )
+    num_rejected = torch.tensor([1, 0], dtype=torch.int32, device=device)
+
+    EagleSpeculator._prepare_decode_inputs(
+        speculator,
+        batch,
+        num_rejected,
+        num_reqs=2,
+        skip_attn=False,
+        batch_desc=None,
+    )
+
+    assert buffers.input_ids.tolist() == [11, 12, 0, 0]
+    # The second request is at max_model_len, so its position and length clamp.
+    assert buffers.positions.tolist() == [6, 9, 7, 7]
+    assert buffers.seq_lens.tolist() == [6, 10, 0, 0]
+    assert buffers.query_start_loc.tolist() == [0, 1, 2, 2, 2]
+    assert speculator.sample_src_positions.tolist() == [4, 5, 0, 0]
+
+
 def test_mrope_positions_preserve_ragged_prefill_and_decode():
     from vllm_metal.pytorch_backend.input_ops import prepare_rope_positions
 
@@ -662,7 +805,7 @@ def test_mrope_positions_preserve_ragged_prefill_and_decode():
         torch.tensor([3, 1], device="mps"),
         torch.tensor([0, 2, 5], device="mps"),
         torch.tensor([0, 4, 0, 3], device="mps"),
-        torch.tensor([0, 4, 0, 1], device="mps"),
+        torch.tensor([1, 2, 4, 5, 6, 999], device="mps"),
     )
     assert state.positions.cpu().tolist() == [
         [73, 74, 11, 12, 13, 0, -1],
@@ -728,36 +871,6 @@ def test_omni_macos_transport_handles_long_names_and_page_padding(with_metadata)
 
 
 @pytest.mark.parametrize(
-    "length", [1, 5, 64, 65, 200], ids=["one", "short", "chunk", "chunk+1", "multi"]
-)
-def test_gdn_chunked_prefill_matches_transformers_recurrence(length):
-    from transformers.models.qwen3_5.modeling_qwen3_5 import (
-        torch_recurrent_gated_delta_rule,
-    )
-
-    from vllm_metal.pytorch_backend.models.qwen3_5 import delta_rule_chunked
-
-    heads, k_dim, v_dim = 3, 32, 16
-    q, k = (
-        torch.nn.functional.normalize(torch.randn(length, heads, k_dim), dim=-1)
-        for _ in range(2)
-    )
-    v = torch.randn(length, heads, v_dim)
-    g = -torch.rand(length, heads)
-    beta = torch.rand(length, heads)
-    state = torch.randn(heads, k_dim, v_dim) * 0.1
-    expected, expected_state = torch_recurrent_gated_delta_rule(
-        q[None], k[None], v[None], g[None], beta[None], state[None], True
-    )
-    out, final = delta_rule_chunked(
-        *(x.to("mps") for x in (q * k_dim**-0.5, k, v, g, beta, state))
-    )
-    # The chunked form reorders the recurrence's fp32 sums.
-    torch.testing.assert_close(out.cpu(), expected[0], atol=1e-5, rtol=1e-4)
-    torch.testing.assert_close(final.cpu(), expected_state[0], atol=1e-5, rtol=1e-4)
-
-
-@pytest.mark.parametrize(
     "pooled",
     [
         pytest.param(False, id="dense"),
@@ -765,10 +878,12 @@ def test_gdn_chunked_prefill_matches_transformers_recurrence(length):
     ],
 )
 def test_gdn_state_carries_across_chunked_prefill_and_decode(pooled):
-    """``pooled`` puts the caches at the start of one buffer holding more than
-    INT_MAX fp32 elements, like the shared KV buffer on a large Mac. MPSGraph
-    matmuls reject a view into it at a non-zero offset, so resumed prefill must
-    copy its slot. Metal wires that whole buffer on first use, hence slow."""
+    """Preserve #1244's resumed-prefill regression above INT_MAX fp32 elements.
+
+    The shared kernel copies the slot into private state before recurrence,
+    avoiding MPSGraph matmuls on the pooled view. Metal wires the whole buffer
+    on first use, so the large-pool case remains slow.
+    """
     from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
     from vllm_metal.pytorch_backend.models.qwen3_5 import _gdn_core
@@ -780,7 +895,7 @@ def test_gdn_state_carries_across_chunked_prefill_and_decode(pooled):
         or torch.mps.recommended_max_memory() < 2 * pool_bytes
     ):
         pytest.skip("Needs a Metal buffer past INT_MAX fp32 elements, with headroom")
-    k_heads, v_heads, k_dim, v_dim, width = 2, 4, 16, 8, 4
+    k_heads, v_heads, k_dim, v_dim, width = 2, 4, 32, 8, 4
     channels = 2 * k_heads * k_dim + v_heads * v_dim
     layer = SimpleNamespace(
         key_dim=k_heads * k_dim,
@@ -807,10 +922,11 @@ def test_gdn_state_carries_across_chunked_prefill_and_decode(pooled):
             start += t.numel()
     untouched = [t[2].clone() for t in layer.kv_cache]
     qkv = torch.randn(76, channels, device="mps")
-    b, a = torch.randn(2, 76, v_heads, device="mps")
+    ba = torch.randn(76, 2 * v_heads, device="mps")
+    b, a = ba.chunk(2, dim=-1)
 
     def step(lo, hi, decode, resumed):
-        # A padded decode row rides along with every prefill; it must stay zero.
+        # A padded decode row rides along with every prefill; it must stay untouched.
         x = torch.cat([qkv[:1] * 0, qkv[lo:hi]])
         md = SimpleNamespace(
             num_decodes=2 if decode else 1,
@@ -821,16 +937,11 @@ def test_gdn_state_carries_across_chunked_prefill_and_decode(pooled):
             non_spec_query_start_loc=torch.tensor([0, 1, 1 + hi - lo], device="mps"),
             has_initial_state=torch.tensor([False, resumed], device="mps"),
         )
-        out = torch.zeros(len(x), v_heads, v_dim, device="mps")
-        _gdn_core(
-            layer,
-            x,
-            torch.cat([b[:1], b[lo:hi]]),
-            torch.cat([a[:1], a[lo:hi]]),
-            out,
-            md,
-        )
-        assert torch.equal(out[0], torch.zeros_like(out[0]))
+        # vLLM's GDN forward passes strided b/a views and an uninitialized output.
+        step_b, step_a = torch.cat([ba[:1], ba[lo:hi]]).chunk(2, dim=-1)
+        out = torch.full((len(x), v_heads, v_dim), float("nan"), device="mps")
+        _gdn_core(layer, x, step_b, step_a, out, md)
+        assert out[0].isnan().all()
         return out[1:].cpu()
 
     got = torch.cat(
@@ -864,7 +975,7 @@ def test_gdn_state_carries_across_chunked_prefill_and_decode(pooled):
             rtol=1e-4,
         )
     torch.testing.assert_close(
-        layer.kv_cache[1][1].cpu().view(v_heads, k_dim, v_dim),
+        layer.kv_cache[1][1].cpu().transpose(-1, -2),
         state,
         atol=1e-4,
         rtol=1e-4,
@@ -872,3 +983,325 @@ def test_gdn_state_carries_across_chunked_prefill_and_decode(pooled):
     assert all(
         torch.equal(t[2], u) for t, u in zip(layer.kv_cache, untouched, strict=True)
     )
+
+
+def test_seeded_sampling_preserves_distribution_and_batch_isolation(
+    run_in_spawn_process,
+):
+    # vLLM registers overrides at worker startup, before optional libraries load.
+    run_in_spawn_process(_check_seeded_sampling)
+
+
+def _check_seeded_sampling():
+    from vllm.v1.worker.gpu.sample import sampler
+
+    from vllm_metal.pytorch_backend.bindings import register_kernel_overrides
+
+    register_kernel_overrides()
+    install()
+    gumbel_sample = sampler.gumbel_sample
+    rows = 8192
+    # Cross a reduction-block boundary, including a partial final block.
+    token_ids = torch.tensor([0, 1023, 1024])
+    logits = torch.full((1, 1025), -float("inf"))
+    logits[:, token_ids] = torch.tensor([0.2, 0.3, 0.5]).log()
+    logits = logits.to("mps").expand(rows, -1)
+    mapping = torch.zeros(rows, dtype=torch.int32, device="mps")
+    positions = torch.arange(rows, device="mps")
+    seed = torch.tensor([42], device="mps")
+    temperature = torch.ones(1, device="mps")
+    actual = gumbel_sample(logits, mapping, temperature, seed, positions, False, False)
+    frequencies = torch.bincount(actual.cpu(), minlength=1025)[token_ids] / rows
+    torch.testing.assert_close(
+        frequencies, torch.tensor([0.2, 0.3, 0.5]), atol=0.02, rtol=0
+    )
+    # Request scheduling must not change the random stream for a given position.
+    order = torch.arange(rows - 1, -1, -1, device="mps")
+    reordered = gumbel_sample(
+        logits, mapping, temperature, seed, positions[order], False, False
+    )
+    assert torch.equal(actual[order], reordered)
+    greedy = gumbel_sample(
+        logits, mapping, temperature * 0, seed, positions, False, False
+    )
+    assert greedy.eq(1024).all()
+
+
+def test_mrv2_sampling_filters_preserve_request_mapping(run_in_spawn_process):
+    run_in_spawn_process(_check_mrv2_sampling_filters)
+
+
+def _check_mrv2_sampling_filters():
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+
+    from vllm_metal.pytorch_backend.bindings import register_kernel_overrides
+
+    register_kernel_overrides()
+    install()
+    state = RequestState(4, 64, 16, 0, 64, torch.device("mps"))
+    state.prompt_len.np[:] = 10
+    state.prompt_len.copy_to_uva()
+    sampler = Sampler(
+        SimpleNamespace(reasoning_config=None), 4, 5, torch.device("mps"), state
+    )
+    params = [
+        SamplingParams(temperature=0),
+        SamplingParams(temperature=0.5, top_k=2, top_p=0.95, seed=17),
+        SamplingParams(
+            temperature=1,
+            top_k=3,
+            top_p=0.7,
+            min_p=0.2,
+            seed=42,
+        ),
+    ]
+    for slot, param in enumerate(params):
+        sampler.add_request(slot, param)
+    sampler.apply_staged_writes()
+    slots = np.array([2, 0, 1])
+    mapping = torch.tensor(slots, device="mps", dtype=torch.int32)
+    logits = torch.tensor(
+        [
+            [2.0, 3.0, 4.0, 5.0, 1.0],
+            [0.0, 1.0, 2.0, 3.0, 4.0],
+            [0.0, 4.0, 4.0, 0.0, 0.0],
+        ],
+        device="mps",
+    )
+    zeros = torch.zeros(3, device="mps", dtype=torch.int32)
+
+    def sample(position):
+        return sampler.sample(
+            logits,
+            mapping,
+            mapping,
+            slots,
+            torch.full((3,), position, device="mps"),
+            zeros,
+            zeros,
+            np.full(3, position + 1),
+        )
+
+    first, processed = sample(10)
+    assert first[:2].tolist() == [3, 4]
+    assert first[2].item() in (1, 2)
+    assert processed[0].isfinite().tolist() == [False, False, False, True, False]
+    assert processed[2, 1:3].tolist() == [8.0, 8.0]
+    assert processed[2].isfinite().tolist() == [False, True, True, False, False]
+    assert torch.equal(sample(10)[0], first)
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        pytest.param({"k": [20, 2048, 7, 1]}, id="top-k"),
+        pytest.param({"p": [1.0, 0.9, 0.5, 0.75]}, id="top-p"),
+        pytest.param(
+            {"k": [20, 2048, 7, 1], "p": [1.0, 0.9, 0.5, 0.75]}, id="top-k-and-p"
+        ),
+    ],
+)
+@pytest.mark.parametrize("sampling_module", ["sampler", "states"])
+def test_mps_sampling_filter_matches_upstream_on_padded_rows_without_sort(
+    run_in_spawn_process, filters, sampling_module
+):
+    run_in_spawn_process(
+        _check_mps_sampling_filter_on_padded_rows, filters, sampling_module
+    )
+
+
+def _check_mps_sampling_filter_on_padded_rows(filters, sampling_module):
+    register_kernel_overrides()
+    install()
+    filter_logits = {
+        "sampler": sampler.apply_top_k_top_p,
+        "states": states.apply_top_k_top_p,
+    }[sampling_module]
+    logits = torch.randn((4, 2048), generator=torch.Generator().manual_seed(123)) * 2.5
+    cpu_filters = {
+        "k": None,
+        "p": None,
+        **{name: torch.tensor(values) for name, values in filters.items()},
+    }
+    mps_filters = {
+        "k": None,
+        "p": None,
+        **{
+            name: torch.tensor(values, device="mps") for name, values in filters.items()
+        },
+    }
+    expected = apply_top_k_top_p_pytorch(logits.clone(), **cpu_filters)
+    padded = torch.nn.functional.pad(logits.to("mps"), (1, 2), value=1000.0)
+    sliced = padded[:, 1:-2]
+
+    with patch.object(
+        torch.Tensor, "sort", side_effect=AssertionError("Unexpected sort")
+    ):
+        actual = filter_logits(sliced, **mps_filters)
+
+    assert torch.equal(actual.cpu(), expected)
+    assert actual.data_ptr() == sliced.data_ptr()
+    assert padded[:, 0].eq(1000.0).all()
+    assert padded[:, -2:].eq(1000.0).all()
+
+
+def test_mps_top_k_top_p_matches_upstream_with_one_dominant_token():
+    logits = torch.tensor(
+        [[0.0] + [tail] * 999 + [-40.0] * 3096 for tail in (-14.0, -15.9)]
+    )
+    top_k = torch.tensor([1000, 1000], dtype=torch.int32)
+    top_p = torch.full((2,), 0.999999)
+    expected = apply_top_k_top_p_pytorch(logits.clone(), top_k, top_p)
+
+    actual = apply_top_k_top_p(logits.to("mps"), top_k.to("mps"), top_p.to("mps")).cpu()
+
+    # Equal-score tokens can have different IDs across sort implementations.
+    assert torch.equal(actual.sort(dim=-1).values, expected.sort(dim=-1).values)
+
+
+def test_mps_top_p_keeps_half_the_candidates_when_all_logits_tie():
+    logits = torch.full((1, 2000), 1.5, device="mps")
+    expected = torch.tensor([[-torch.inf] * 1000 + [1.5] * 1000])
+
+    actual = apply_top_k_top_p(logits, None, torch.tensor([0.5], device="mps"))
+
+    assert torch.equal(actual.cpu().sort(dim=-1).values, expected)
+
+
+@pytest.mark.parametrize("row_stride", [0, 2], ids=["broadcast", "overlap"])
+def test_mps_sampling_filter_does_not_write_overlapping_rows(row_stride):
+    storage = torch.arange(6.0, 0.0, -1.0, device="mps")
+    logits = storage.as_strided((2, 4), (row_stride, 1))
+    top_k = torch.tensor([1, 3], dtype=torch.int32)
+    expected = apply_top_k_top_p_pytorch(logits.cpu().clone(), top_k, None)
+
+    actual = apply_top_k_top_p(logits, top_k.to("mps"), None)
+
+    assert torch.equal(actual.cpu(), expected)
+    assert storage.tolist() == [6.0, 5.0, 4.0, 3.0, 2.0, 1.0]
+
+
+def test_mps_top_p_preserves_top_k_for_positive_infinity():
+    logits = torch.tensor([[float("inf"), 3.0, 2.0, 1.0]])
+    top_k = torch.tensor([2], dtype=torch.int32)
+    top_p = torch.tensor([0.9])
+    expected = apply_top_k_top_p_pytorch(logits.clone(), top_k, top_p)
+
+    actual = apply_top_k_top_p(logits.to("mps"), top_k.to("mps"), top_p.to("mps"))
+
+    assert torch.equal(actual.cpu(), expected)
+
+
+def test_omni_platform_peak_memory_resets_per_interval():
+    pytest.importorskip("vllm_omni")
+    from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
+
+    size = 256 << 20
+    MPSOmniPlatform.reset_peak_memory_stats()
+    start = MPSOmniPlatform.max_memory_reserved()
+    with mmap.mmap(-1, size) as buf:
+        for offset in range(0, size, 1 << 20):
+            buf[offset : offset + (1 << 20)] = b"\x01" * (1 << 20)
+    peak = MPSOmniPlatform.max_memory_reserved()
+    assert peak - start >= size * 0.9
+    assert MPSOmniPlatform.max_memory_allocated() >= peak
+
+    MPSOmniPlatform.reset_peak_memory_stats()
+    assert MPSOmniPlatform.max_memory_reserved() < peak - size // 2
+
+
+def test_omni_platform_diffusion_defaults():
+    pytest.importorskip("vllm_omni")
+    from vllm_omni.diffusion.attention.backends.registry import (
+        DiffusionAttentionBackendEnum,
+    )
+
+    from vllm_metal.pytorch_backend.omni_platform import MPSOmniPlatform
+
+    assert MPSOmniPlatform.is_initialized()
+    assert (
+        MPSOmniPlatform.get_diffusion_attn_backend_cls(None, 64)
+        == DiffusionAttentionBackendEnum.TORCH_SDPA.get_path()
+    )
+
+
+@pytest.fixture
+def hybrid_state():
+    """Use the upstream constructor so deleted state fields cannot be faked."""
+    from vllm.config import CacheConfig
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    install()
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            get_inputs_embeds_size=lambda: 4,
+            dtype=torch.float16,
+            enable_prompt_embeds=False,
+            uses_mrope=False,
+            supports_multimodal_inputs=False,
+            max_model_len=16,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
+        cache_config=CacheConfig(enable_prefix_caching=True, mamba_block_size=4),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        num_speculative_tokens=0,
+        use_replayssm_trackers=False,
+    )
+    return MambaHybridModelState(config, torch.nn.Module(), None, torch.device("mps"))
+
+
+def test_hybrid_prefix_cache_uses_mps_aligned_indices(hybrid_state):
+    from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+
+    spec = MambaSpec(block_size=4, shapes=((2, 2),), dtypes=(torch.float16,))
+    hybrid_state.model.get_mamba_state_copy_funcs = lambda types: {
+        spec.mamba_type: (get_temporal_copy_spec,)
+    }
+    context = hybrid_state.vllm_config.compilation_config.static_forward_context
+    context["conv"] = SimpleNamespace(kv_cache=[torch.zeros((6, 2, 2), device="mps")])
+    config = KVCacheConfig(
+        num_blocks=6,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {"conv": MambaManager.layer_config(spec, enable_prefix_caching=True)}
+            )
+        ],
+    )
+    tables = BlockTables([4], 2, 8, [4], torch.device("mps"))
+    tables.append_block_ids(0, ([1, 2, 3, 4],), True)
+    tables.append_block_ids(1, ([4, 3, 2, 1],), True)
+    tables.apply_staged_writes()
+    tables.gather_block_tables(torch.tensor([1, 0], device="mps"), 2)
+    hybrid_state.initialize_kv_cache(config, tables)
+    indices = hybrid_state._mamba_ctx.compute_aligned_state_indices(
+        torch.tensor([5, 4], device="mps"), 2
+    )
+    assert indices.tolist() == [[[3], [1]]]
+    tables.gather_block_tables(torch.tensor([0], device="mps"), 1)
+    assert hybrid_state._mamba_ctx.compute_aligned_state_indices(
+        torch.tensor([9], device="mps"), 1
+    ).tolist() == [[[3]]]
+    assert hybrid_state._mamba_ctx.compute_aligned_state_indices(
+        torch.empty(0, device="mps"), 0
+    ).shape == (1, 0, 1)
+
+
+@pytest.mark.parametrize("mapping", [[0, 1], [1, 0]])
+def test_mrope_decode_positions_follow_token_order(mapping):
+    from vllm.v1.worker.gpu.mm.rope import RopeState
+
+    install()
+    state = RopeState(3, 2, 4, 32, torch.device("mps"))
+    state.prefill_delta.gpu.copy_(torch.tensor([3, 7], device="mps"))
+    state.prepare_positions(
+        torch.tensor(mapping, device="mps"),
+        torch.tensor([0, 1, 2], device="mps"),
+        torch.tensor([4, 4], device="mps"),
+        torch.tensor([20, 10], device="mps"),
+    )
+    expected = [20 + [3, 7][mapping[0]], 10 + [3, 7][mapping[1]]]
+    assert state.get_positions(2).tolist() == [expected] * 3

@@ -13,7 +13,6 @@ from transformers import WhisperTokenizer
 from transformers.models.whisper.tokenization_whisper import LANGUAGES, TO_LANGUAGE_CODE
 from vllm.config import SpeechToTextConfig
 from vllm.model_executor.models.whisper_utils import ISO639_1_SUPPORTED_LANGS
-from vllm.v1.sample.sampler import Sampler
 
 from vllm_metal.stt.audio import (
     N_SAMPLES,
@@ -26,6 +25,7 @@ from vllm_metal.stt.audio import (
 )
 from vllm_metal.stt.protocol import TranscriptionResult, TranscriptionSegment
 from vllm_metal.stt.sampling import STTSampling
+from vllm_metal.v1.sampling import Sampler
 
 from .config import WHISPER_MAX_DECODE_TOKENS
 from .model import WhisperModel
@@ -43,14 +43,10 @@ WHISPER_TASKS = frozenset({"transcribe", "translate"})
 
 class WhisperTranscriber:
     @staticmethod
-    def validate_language(
-        code: str | None,
-        *,
-        default: str | None = "en",
-    ) -> str | None:
-        """Validate and normalize an ISO 639-1 language code."""
+    def validate_language(code: str | None) -> str | None:
+        """Normalize a language code, keeping None for auto-detection."""
         if code is None:
-            return default
+            return None
 
         code = code.strip().lower()
         code = TO_LANGUAGE_CODE.get(code, code)
@@ -276,9 +272,9 @@ class WhisperTranscriber:
             )
 
         if self.model.is_multilingual:
-            return self.validate_language(language, default=None), task
+            return self.validate_language(language), task
 
-        resolved_language = self.validate_language(language, default=None)
+        resolved_language = self.validate_language(language)
         if task == "translate":
             raise ValueError("English-only Whisper models do not support translation.")
         if resolved_language not in (None, "en"):

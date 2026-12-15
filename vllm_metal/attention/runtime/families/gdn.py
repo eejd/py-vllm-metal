@@ -99,7 +99,14 @@ class GDNHybridConfig:
 # mlx-lm names the text-only loads by the outer config; mlx-vlm flattens the
 # nested text config, so the same family also arrives as the ``_text`` types.
 GDN_MODEL_TYPES = frozenset(
-    {"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_next"}
+    {
+        "prism_hadamard_qwen35",
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+        "qwen3_next",
+    }
 )
 
 GDN_FAMILY = StateFamilySpec(
@@ -107,8 +114,7 @@ GDN_FAMILY = StateFamilySpec(
     wrapper_cls=GDNPagedAttentionWrapper,
     is_state_module=is_linear_attention,
     mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-    # Scheduler-side mamba caching strategies the GDN state path implements.
-    supported_cache_modes=("none", "align"),
+    supports_prefix_caching=True,
     layer_name="linear_attn",
 )
 

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Literal
@@ -11,13 +10,18 @@ from typing import TYPE_CHECKING, Literal
 import mlx.core as mx
 import torch
 from vllm.logger import init_logger
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
 )
 
 import vllm_metal.envs as envs
@@ -41,7 +45,6 @@ from vllm_metal.attention.runtime.protocol import PagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.attention.yoco import try_enable_gemma4_yoco_fast_prefill
 from vllm_metal.config import (
-    PAGED_ATTENTION_MIN_BLOCKS,
     MetalConfig,
     get_config,
 )
@@ -62,8 +65,8 @@ logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, kw_only=True)
-class TurboQuantAttentionSpec(FullAttentionSpec):
-    """FullAttentionSpec for TurboQuant-compressed KV cache.
+class TurboQuantAttentionSpec(AttentionSpec):
+    """AttentionSpec for TurboQuant-compressed KV cache.
 
     Publishes the packed per-(head, token) byte count through the base
     spec's ``state_content_bytes`` field so vLLM's scheduler budgets
@@ -91,49 +94,6 @@ class TurboQuantAttentionSpec(FullAttentionSpec):
                     self.head_size, self.k_quant, self.v_quant
                 ),
             )
-
-    @classmethod
-    def merge(cls, specs: Sequence[FullAttentionSpec]) -> TurboQuantAttentionSpec:
-        # vLLM's uniformity probe treats AssertionError as "mixed spec type".
-        turbo_specs: list[TurboQuantAttentionSpec] = []
-        for spec in specs:
-            if not isinstance(spec, TurboQuantAttentionSpec):
-                raise AssertionError(
-                    "All attention layers in the same KV cache group must be "
-                    "TurboQuantAttentionSpec."
-                )
-            turbo_specs.append(spec)
-        if not turbo_specs:
-            raise ValueError("TurboQuantAttentionSpec.merge() requires specs")
-
-        k_set = {s.k_quant for s in turbo_specs}
-        v_set = {s.v_quant for s in turbo_specs}
-        if len(k_set) != 1 or len(v_set) != 1:
-            raise ValueError(
-                "All TurboQuant layers in the same cache group must share the "
-                "same (k_quant, v_quant); mixed-quant groups are not supported."
-            )
-        first = turbo_specs[0]
-        return cls(
-            block_size=first.block_size,
-            num_kv_heads=first.num_kv_heads,
-            head_size=first.head_size,
-            head_size_v=first.head_size_v,
-            dtype=first.dtype,
-            page_size_padded=first.page_size_padded,
-            sliding_window=cls.merge_window_sizes(
-                {s.sliding_window for s in turbo_specs if s.sliding_window is not None}
-            ),
-            attention_chunk_size=cls.merge_window_sizes(
-                {
-                    s.attention_chunk_size
-                    for s in turbo_specs
-                    if s.attention_chunk_size is not None
-                }
-            ),
-            k_quant=k_set.pop(),
-            v_quant=v_set.pop(),
-        )
 
 
 def turboquant_state_content_bytes(head_dim: int, k_quant: str, v_quant: str) -> int:
@@ -255,7 +215,6 @@ def uses_metal_offloading(vllm_config: VllmConfig) -> bool:
 
 @dataclass(frozen=True)
 class _PagedAttentionPlan:
-    block_size: int
     fraction: float
     metal_limit: int
     usable_metal: int
@@ -263,13 +222,20 @@ class _PagedAttentionPlan:
     overhead: int
     per_block_bytes: int
     kv_budget: int
-    num_blocks: int
     # KV offload host pool. Pageable, but the same physical RAM as the wired
     # cache on unified memory. Additional to an explicit cache byte budget.
     kv_offload_pool: int = 0
     kv_offload_pool_auto: bool = False
     sized_down_by_probe: bool = False
     explicit_kv_budget: int | None = None
+
+    @property
+    def user_sized_pool(self) -> bool:
+        """True when the user sized the pool, so it is theirs to lower.
+
+        An automatic pool was sized for the user, who never set the flag.
+        """
+        return bool(self.kv_offload_pool) and not self.kv_offload_pool_auto
 
     def format_breakdown(self) -> str:
         if self.explicit_kv_budget is not None:
@@ -311,10 +277,43 @@ class _PagedAttentionPlan:
                 f"increase --gpu-memory-utilization (currently {self.fraction})",
                 "use a smaller or more quantized model",
             ]
-        # An automatic pool was sized for the user, who never set the flag.
-        if self.kv_offload_pool and not self.kv_offload_pool_auto:
+        if self.user_sized_pool:
             mitigations.insert(0, "lower --kv-offloading-size")
         return "Mitigations: " + "; ".join(mitigations) + "."
+
+
+@dataclass(frozen=True)
+class ResidencySetSizePlan:
+    """Stores info so MLX residency set size can be determined once KV cache size
+    is known.
+    """
+
+    metal_limit: int
+    model_memory: int
+    overhead: int
+
+    def calc_mlx_rs_size(self, kv_cache: int) -> int:
+        """Return MLX's residency set size beside a KV cache of ``kv_cache`` bytes.
+
+        Raises if the KV cache does not fit Metal's working set.
+        """
+        max_kv_cache = self.metal_limit - self.model_memory - self.overhead
+        if kv_cache > max_kv_cache:
+            # Round down so the suggested size itself fits.
+            fix = (
+                "Lower --kv-cache-memory-bytes or --num-gpu-blocks-override so "
+                f"the KV cache is at most {max_kv_cache // 10**7 / 100:.2f}GB."
+                if max_kv_cache > 0
+                else "The model and its overhead alone fill it."
+            )
+            raise ValueError(
+                f"Paged attention: the KV cache ({kv_cache / 1e9:.2f}GB) does not "
+                f"fit Metal's working set ({self.metal_limit / 1e9:.2f}GB) beside "
+                f"the model ({self.model_memory / 1e9:.2f}GB) and its overhead "
+                f"including activations ({self.overhead / 1e9:.2f}GB), so a "
+                f"forward pass could fail with a Metal out-of-memory error. {fix}"
+            )
+        return self.metal_limit - kv_cache
 
 
 # The commit probe (``vllm_metal.utils.probe_commit``) touches a bounded sample
@@ -443,7 +442,6 @@ class ModelCachePolicy:
     def scheduler_memory_reporting_mode(
         self,
     ) -> Literal[
-        "paged_attention_capacity",
         "paged_attention_layout_budget",
         "pooling_no_kv",
     ]:
@@ -454,9 +452,7 @@ class ModelCachePolicy:
             and not pooling_backend.capabilities.uses_kv_cache
         ):
             return "pooling_no_kv"
-        if self._uses_upstream_storage():
-            return "paged_attention_layout_budget"
-        return "paged_attention_capacity"
+        return "paged_attention_layout_budget"
 
     def _hybrid_plan(self) -> HybridRuntimePlan:
         """Return the resolved hybrid plan, failing fast if lifecycle skipped it."""
@@ -467,9 +463,6 @@ class ModelCachePolicy:
                 "ModelLifecycle.resolve_model_dims must run before cache sizing"
             )
         return plan
-
-    def _uses_upstream_storage(self) -> bool:
-        return self._runner.is_hybrid or self._runner._draft_dims is None
 
     def _uses_grouped_attention(self) -> bool:
         """Return whether the scheduler keeps distinct attention-window groups."""
@@ -494,6 +487,13 @@ class ModelCachePolicy:
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """Build the scheduler-visible KV cache specification."""
+        return {
+            name: layer.spec
+            for name, layer in self.get_kv_cache_layer_configs().items()
+        }
+
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """Build each physical layout together with its allocation policy."""
         pooling_backend = self._runner._pooling_backend
         if (
             pooling_backend is not None
@@ -504,6 +504,9 @@ class ModelCachePolicy:
         self._require_supported_per_layer_shapes()
         block_size = self._runner.cache_config.block_size
         torch_dtype = MLX_TO_TORCH_DTYPE[self._require_kv_cache_dtype()]
+        inkling_plan = getattr(self._runner, "inkling2_plan", None)
+        if inkling_plan is not None:
+            return inkling_plan.cache_layer_configs(block_size, torch_dtype)
         config = get_config()
         use_turboquant = self._use_turboquant(config)
 
@@ -513,45 +516,62 @@ class ModelCachePolicy:
         # mapping assigns the owners first).  Emit no spec for the sharers, so
         # the engine sizes against the layers that were actually allocated --
         # the same way upstream expresses sharing by omission in
-        # ``GPUModelRunner.get_kv_cache_spec``.
+        # ``get_kv_cache_layer_configs`` in vllm/v1/worker/gpu/attn_utils.py.
         num_spec_layers = self._runner.num_layers
         if self._runner._yoco_cache_mapping is not None:
             num_spec_layers, _ = self._runner._yoco_cache_mapping
-        specs: dict[str, KVCacheSpec] = {}
-        use_grouped_attention = self._uses_grouped_attention()
+        configs: dict[str, KVCacheLayerConfig] = {}
+        # TurboQuant and MLA layers always allocate as full attention.
+        windows = (
+            self._runner.sliding_window_per_layer
+            if self._uses_grouped_attention()
+            and not use_turboquant
+            and not self._runner.is_mla
+            else None
+        )
+        full = FullAttentionManager.config()
 
-        def attention_spec(layer_idx: int) -> KVCacheSpec:
-            return self._attention_layer_spec(
-                layer_idx,
+        def attention_config(layer_idx: int) -> KVCacheLayerConfig:
+            manager = full
+            if windows is not None and windows[layer_idx] >= 0:
+                manager = SlidingWindowManager.config(sliding_window=windows[layer_idx])
+            spec = self._attention_layer_spec(
                 block_size=block_size,
                 num_kv_heads=kv_heads[layer_idx],
                 head_dim=head_dims[layer_idx],
                 torch_dtype=torch_dtype,
                 use_turboquant=use_turboquant,
                 config=config,
-                use_grouped_attention=use_grouped_attention,
             )
+            return KVCacheLayerConfig(manager, spec)
 
         if self._runner.is_hybrid:
             hybrid_plan = self._hybrid_plan()
-            state_spec = self._state_layer_spec(hybrid_plan)
+            state_config = MambaManager.layer_config(
+                self._state_layer_spec(hybrid_plan),
+                enable_prefix_caching=self._runner.cache_config.enable_prefix_caching,
+            )
             for layer_idx in range(num_spec_layers):
                 if hybrid_plan.layers.is_state_layer(layer_idx):
-                    specs[f"layers.{layer_idx}.{hybrid_plan.family.layer_name}"] = (
-                        state_spec
+                    configs[f"layers.{layer_idx}.{hybrid_plan.family.layer_name}"] = (
+                        state_config
                     )
                 elif hybrid_plan.layers.is_attention_layer(layer_idx):
-                    specs[f"layers.{layer_idx}.self_attn"] = attention_spec(layer_idx)
+                    configs[f"layers.{layer_idx}.self_attn"] = attention_config(
+                        layer_idx
+                    )
         else:
             for layer_idx in range(num_spec_layers):
-                specs[f"layers.{layer_idx}.self_attn"] = attention_spec(layer_idx)
+                configs[f"layers.{layer_idx}.self_attn"] = attention_config(layer_idx)
 
-        specs.update(
-            self._draft_layer_specs(block_size=block_size, torch_dtype=torch_dtype)
+        draft_specs = self._draft_layer_specs(
+            block_size=block_size, torch_dtype=torch_dtype
         )
         if self._runner._drafter is not None:
-            specs.update(self._runner._drafter.kv_specs(block_size))
-        return specs
+            draft_specs.update(self._runner._drafter.kv_specs(block_size))
+        for name, spec in draft_specs.items():
+            configs[name] = KVCacheLayerConfig(full, spec, is_draft=True)
+        return configs
 
     def _state_layer_spec(self, hybrid_plan: HybridRuntimePlan) -> MambaSpec:
         """Build the scheduler-visible spec shared by every state layer."""
@@ -562,12 +582,10 @@ class ModelCachePolicy:
         return hybrid_plan.state_cache_spec(
             mamba_block_size=mamba_block_size,
             page_size_padded=cache_config.mamba_page_size_padded,
-            mamba_cache_mode=cache_config.mamba_cache_mode,
         )
 
     def _attention_layer_spec(
         self,
-        layer_idx: int,
         *,
         block_size: int,
         num_kv_heads: int,
@@ -575,7 +593,6 @@ class ModelCachePolicy:
         torch_dtype: torch.dtype,
         use_turboquant: bool,
         config: MetalConfig,
-        use_grouped_attention: bool,
     ) -> KVCacheSpec:
         """Build the scheduler-visible spec for one attention layer."""
         if use_turboquant:
@@ -586,12 +603,7 @@ class ModelCachePolicy:
                 k_quant=config.k_quant,
                 v_quant=config.v_quant,
             )
-        # MLA caches a single latent tensor per layer, not separate K and V
-        # (see ``MLAPagedLatentCache``), which is why ``_kv_factor`` bills it
-        # at 1.  ``FullAttentionSpec`` bakes the 2x K/V factor into
-        # ``page_size_bytes`` (head_size + head_size_v), so describing MLA with
-        # it makes the engine halve the block count it plans against relative
-        # to the pool actually allocated.
+        # MLA stores one latent vector per token; its spec encodes that shape.
         if self._runner.is_mla:
             return MLAAttentionSpec(
                 block_size=block_size,
@@ -599,15 +611,7 @@ class ModelCachePolicy:
                 head_size=head_dim,
                 dtype=torch_dtype,
             )
-        if use_grouped_attention:
-            return self._build_attention_spec(
-                layer_idx=layer_idx,
-                block_size=block_size,
-                num_kv_heads=num_kv_heads,
-                head_dim=head_dim,
-                torch_dtype=torch_dtype,
-            )
-        return FullAttentionSpec(
+        return AttentionSpec(
             block_size=block_size,
             num_kv_heads=num_kv_heads,
             head_size=head_dim,
@@ -621,14 +625,14 @@ class ModelCachePolicy:
 
         Draft models must be plain transformers (no sliding window / MLA /
         hybrid) -- enforced at startup by ``resolve_draft_dims`` -- so a
-        uniform ``FullAttentionSpec`` per layer under distinct synthetic names
+        uniform ``AttentionSpec`` per layer under distinct synthetic names
         is enough to let the scheduler size the draft's KV cache.
         """
         draft_dims = self._runner._draft_dims
         if draft_dims is None:
             return {}
         return {
-            f"draft_layers.{layer_idx}.self_attn": FullAttentionSpec(
+            f"draft_layers.{layer_idx}.self_attn": AttentionSpec(
                 block_size=block_size,
                 num_kv_heads=draft_dims.num_kv_heads,
                 head_size=draft_dims.head_dim,
@@ -637,38 +641,8 @@ class ModelCachePolicy:
             for layer_idx in range(draft_dims.num_layers)
         }
 
-    def _build_attention_spec(
-        self,
-        layer_idx: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_dim: int,
-        torch_dtype: torch.dtype,
-    ) -> FullAttentionSpec | SlidingWindowSpec:
-        """Build the scheduler spec for one standard attention cache layer."""
-        sliding_windows = self._runner.sliding_window_per_layer
-        if sliding_windows is not None and sliding_windows[layer_idx] >= 0:
-            return SlidingWindowSpec(
-                block_size=block_size,
-                num_kv_heads=num_kv_heads,
-                head_size=head_dim,
-                dtype=torch_dtype,
-                sliding_window=sliding_windows[layer_idx],
-            )
-        return FullAttentionSpec(
-            block_size=block_size,
-            num_kv_heads=num_kv_heads,
-            head_size=head_dim,
-            dtype=torch_dtype,
-        )
-
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
-        """Bind layout-driven caches from the final engine configuration.
-
-        Count-initialized draft-model runtimes adopt the engine's groups;
-        other runtimes bind the engine's shared backing here.
-        """
-        self._adopt_draft_scheduler_group(kv_cache_config)
+        """Bind layout-driven caches from the final engine configuration."""
         runtime = self._runner.paged_attention_runtime
         pooling_backend = self._runner._pooling_backend
         if (
@@ -683,37 +657,32 @@ class ModelCachePolicy:
             logger.info("Encoder pooling: no KV cache initialized.")
             return
 
-        if self._uses_upstream_storage():
-            if runtime is not None:
-                raise RuntimeError(
-                    "upstream storage must be initialized after cache planning"
-                )
-            self._initialize_upstream_storage(kv_cache_config)
-            logger.info(
-                "KV cache config received: %d grouped blocks "
-                "(MLX layout initialized from vLLM config)",
-                kv_cache_config.num_blocks,
-            )
-            return
-
-        if runtime is not None and kv_cache_config.num_blocks > runtime.num_blocks():
-            raise ValueError(
-                f"Engine KV cache config requests {kv_cache_config.num_blocks} "
-                f"blocks but the Metal paged pool was allocated with "
-                f"{runtime.num_blocks()}. vllm-metal sizes its pool from "
-                "available Metal memory and cannot grow it afterwards. If "
-                "--num-gpu-blocks-override is set, lower or remove it; "
-                "otherwise this is a capacity-accounting bug, please report it."
-            )
         if runtime is not None:
-            self._adopt_scheduler_groups(runtime, kv_cache_config)
+            raise RuntimeError(
+                "upstream storage must be initialized after cache planning"
+            )
+        self._initialize_upstream_storage(kv_cache_config)
         logger.info(
-            "KV cache config received: %d blocks (MLX manages cache internally)",
+            "KV cache config received: %d grouped blocks "
+            "(MLX layout initialized from vLLM config)",
             kv_cache_config.num_blocks,
         )
 
     def _initialize_upstream_storage(self, kv_cache_config: KVCacheConfig) -> None:
         self.validate_paged_attention_support()
+        inkling_plan = getattr(self._runner, "inkling2_plan", None)
+        if inkling_plan is not None:
+            from vllm_metal.attention.runtime.inkling2 import Inkling2Runtime
+
+            inkling_runtime = Inkling2Runtime(
+                inkling_plan, self._require_kv_cache_dtype()
+            )
+            inkling_runtime.initialize_from_config(kv_cache_config)
+            inkling_runtime.patch_model(self._runner.model)
+            self._runner.install_paged_attention_runtime(
+                inkling_runtime, block_size=inkling_runtime.kv_group_block_sizes()[0]
+            )
+            return
         if self._runner.is_hybrid:
             runtime = self._build_hybrid_backend()
             runtime.initialize_from_config(kv_cache_config)
@@ -721,14 +690,11 @@ class ModelCachePolicy:
             self._runner.install_paged_attention_runtime(
                 runtime, block_size=self._runner.cache_config.block_size
             )
-            self._runner.install_drafter(
-                num_blocks=kv_cache_config.num_blocks,
-                block_size=self._runner.cache_config.block_size,
-            )
+            self._runner.install_drafter()
             return
         model_layer_names = self._attention_layer_names()
         runtime = (
-            self._build_mla_backend(self._runner.cache_config.block_size)
+            self._build_mla_backend()
             if self._runner.is_mla
             else self._build_sdpa_backend(
                 block_size=self._runner.cache_config.block_size
@@ -739,8 +705,17 @@ class ModelCachePolicy:
         block_size = runtime.kv_group_block_sizes()[0]
         self.install_gemma4_mtp_kv_sharing(runtime, block_size=block_size)
         self._runner.install_paged_attention_runtime(runtime, block_size=block_size)
+        from vllm_metal.v1.draft_model_proposer import DraftModelProposer
+
         drafter = self._runner._drafter
-        if drafter is not None and (drafter_specs := drafter.kv_specs(block_size)):
+        if isinstance(drafter, DraftModelProposer):
+            drafter.bind_paged_cache(
+                storage=runtime.storage,
+                kv_cache_config=kv_cache_config,
+                dtype=self._require_kv_cache_dtype(),
+                target_max_model_len=self._runner.model_config.max_model_len,
+            )
+        elif drafter is not None and (drafter_specs := drafter.kv_specs(block_size)):
             groups = self._scheduler_group_indices_for_layers(
                 kv_cache_config, tuple(drafter_specs)
             )
@@ -753,67 +728,11 @@ class ModelCachePolicy:
                 group_index=groups[0],
                 max_model_len=self._runner.model_config.max_model_len,
             )
-        self._runner.install_drafter(
-            num_blocks=kv_cache_config.num_blocks, block_size=block_size
-        )
+        self._runner.install_drafter()
         try_enable_gemma4_yoco_fast_prefill(
             self._runner.model,
             self._runner.model_args,
             num_paged_layers=n_patched,
-        )
-
-    def _adopt_scheduler_groups(
-        self,
-        runtime: PagedAttentionRuntime,
-        kv_cache_config: KVCacheConfig,
-    ) -> None:
-        if isinstance(runtime, SDPAPagedAttentionRuntime):
-            runtime.adopt_scheduler_groups(
-                kv_cache_config, self._attention_layer_names()
-            )
-            self._runner.install_paged_attention_runtime(
-                runtime, block_size=runtime.kv_group_block_sizes()[0]
-            )
-
-    def _adopt_draft_scheduler_group(self, kv_cache_config: KVCacheConfig) -> None:
-        """Pass the scheduler KV group and final context limit to the drafter.
-
-        The draft model's own physical backend is already built by this
-        point (``install_drafter``, called from ``determine_available_memory``
-        -- before the engine has computed ``kv_cache_config``, so it cannot
-        know its group index at construction time). This runs after, once
-        ``kv_cache_config.kv_cache_groups`` exists, and resolves which group
-        the synthetic ``draft_layers.*`` names from
-        ``ModelCachePolicy._draft_layer_specs`` landed in -- mirroring
-        ``_adopt_scheduler_groups``'s resolution for the target. No-op without a
-        draft model configured.
-        """
-        draft_dims = self._runner._draft_dims
-        if draft_dims is None:
-            return
-        layer_names = tuple(
-            f"draft_layers.{layer_idx}.self_attn"
-            for layer_idx in range(draft_dims.num_layers)
-        )
-        group_indices = self._scheduler_group_indices_for_layers(
-            kv_cache_config, layer_names
-        )
-        if len(group_indices) != 1:
-            raise NotImplementedError(
-                "draft-model speculative decoding requires all draft layers "
-                "to share one scheduler KV cache group"
-            )
-
-        from vllm_metal.v1.draft_model_proposer import DraftModelProposer
-
-        drafter = self._runner._drafter
-        if not isinstance(drafter, DraftModelProposer):
-            raise RuntimeError(
-                "draft KV-cache spec registered but no DraftModelProposer is "
-                f"installed (got {type(drafter).__name__})"
-            )
-        drafter.adopt_scheduler_group(
-            group_indices[0], self._runner.model_config.max_model_len
         )
 
     def _scheduler_group_indices_for_layers(
@@ -841,66 +760,18 @@ class ModelCachePolicy:
         return tuple(f"layers.{layer_idx}.self_attn" for layer_idx in range(num_layers))
 
     def get_cache_block_size_bytes(self) -> int:
-        """Return the byte size of one cache block.
-
-        For per-layer shapes, sums each layer's contribution individually.
-        For uniform shapes, reduces to the existing product formula. Adds the
-        draft model's own per-block bytes when one is configured (see
-        ``_draft_cache_block_size_bytes``), so every caller of this method --
-        scheduler capacity reporting and the local budget-to-num_blocks
-        division alike -- sizes against the true combined cost of one block
-        index, which now has real storage in both the target's and the
-        draft's KV-cache groups.
-        """
-        self._require_supported_per_layer_shapes()
-        block_size = self._runner.cache_config.block_size
-        dtype_size = self._require_kv_cache_dtype().size
-        num_kv_layers = self._num_kv_cache_layers()
-
-        # TurboQuant uses quantized KV cache with different byte layout
-        config = get_config()
-        if self._use_turboquant(config):
-            return (
-                num_kv_layers
-                * turboquant_page_size_bytes(
-                    block_size=block_size,
-                    num_kv_heads=self._runner.num_kv_heads,
-                    head_dim=self._runner.head_dim,
-                    k_quant=config.k_quant,
-                    v_quant=config.v_quant,
-                )
-                + self._draft_cache_block_size_bytes()
-            )
-
-        return (
-            self._kv_factor() * block_size * dtype_size * self._kv_layer_size_sum()
-            + self._draft_cache_block_size_bytes()
+        """Return target and ordinary draft attention bytes per logical block."""
+        specs = self.get_kv_cache_spec()
+        drafter = self._runner._drafter
+        if drafter is not None:
+            # Preserve the estimate's exclusion of block-drafter storage.
+            for name in drafter.kv_specs(self._runner.cache_config.block_size):
+                del specs[name]
+        return sum(
+            spec.page_size_bytes
+            for spec in specs.values()
+            if isinstance(spec, AttentionSpec)
         )
-
-    def _draft_cache_block_size_bytes(self) -> int:
-        """Byte size of one draft-model cache block, or 0 without a draft.
-
-        Derived from the same ``FullAttentionSpec`` objects
-        ``_draft_layer_specs`` registers with the scheduler
-        (``page_size_bytes``), rather than a parallel hand-rolled
-        formula, so the two cannot drift apart. Naturally 0 when no draft is
-        configured, since ``_draft_layer_specs`` returns ``{}`` in that case.
-        """
-        block_size = self._runner.cache_config.block_size
-        torch_dtype = MLX_TO_TORCH_DTYPE[self._require_kv_cache_dtype()]
-        specs = self._draft_layer_specs(block_size=block_size, torch_dtype=torch_dtype)
-        return sum(spec.page_size_bytes for spec in specs.values())
-
-    def build_paged_attention_runtime(
-        self, *, block_size: int
-    ) -> PagedAttentionRuntime:
-        """Create the paged-attention backend for the loaded model."""
-        self._require_supported_per_layer_shapes()
-        if self._runner.is_hybrid:
-            return self._build_hybrid_backend()
-        if self._runner.is_mla:
-            return self._build_mla_backend(block_size)
-        return self._build_sdpa_backend(block_size)
 
     def install_gemma4_mtp_kv_sharing(
         self,
@@ -932,17 +803,12 @@ class ModelCachePolicy:
         return HybridPagedAttentionRuntime(
             hybrid_plan=self._hybrid_plan(),
             dtype=self._require_kv_cache_dtype(),
-            mamba_cache_mode=self._runner.cache_config.mamba_cache_mode,
+            prefix_caching=self._runner.cache_config.enable_prefix_caching,
         )
 
-    def _build_mla_backend(self, block_size: int) -> MLAPagedAttentionRuntime:
+    def _build_mla_backend(self) -> MLAPagedAttentionRuntime:
         self._reject_turboquant_for_mla()
-        return MLAPagedAttentionRuntime(
-            num_layers=self._runner.num_layers,
-            latent_dim=self._runner.mla_latent_dim,
-            block_size=block_size,
-            dtype=self._require_kv_cache_dtype(),
-        )
+        return MLAPagedAttentionRuntime()
 
     def _reject_turboquant_for_mla(self) -> None:
         if self._runner.is_mla and get_config().turboquant:
@@ -954,8 +820,6 @@ class ModelCachePolicy:
 
     def _build_sdpa_backend(self, block_size: int) -> SDPAPagedAttentionRuntime:
         num_layers, cache_idx_map = self._cache_layer_mapping()
-        config = get_config()
-        kv_heads, head_dims = self._cache_layer_shapes(num_layers)
         # YOCO's ``build_yoco_cache_mapping`` assigns the first
         # ``num_cache_layers`` model layers identity-style (``mapping[i] = i``),
         # so slicing the first ``num_cache_layers`` entries of the full
@@ -965,17 +829,9 @@ class ModelCachePolicy:
         sw = self._runner.sliding_window_per_layer
         sw_list = sw[:num_layers] if sw is not None else None
         return SDPAPagedAttentionRuntime(
-            num_layers=num_layers,
-            num_kv_heads=self._runner.num_kv_heads,
-            head_dim=self._runner.head_dim,
             block_size=block_size,
             dtype=self._require_kv_cache_dtype(),
-            turboquant=config.turboquant,
-            k_quant=config.k_quant if config.turboquant else None,
-            v_quant=config.v_quant if config.turboquant else None,
             cache_idx_map=cache_idx_map,
-            kv_heads_per_layer=kv_heads,
-            head_dim_per_layer=head_dims,
             sliding_window_per_layer=sw_list,
         )
 
@@ -1016,31 +872,11 @@ class ModelCachePolicy:
                 "SDPA-layer index remapping, which is not yet implemented."
             )
 
-    def _kv_layer_size_sum(self) -> int:
-        """Sum of ``kv_heads × head_dim`` across KV cache layers.
-
-        For uniform models this equals ``num_kv_layers × kv_heads × head_dim``.
-        """
-        num_kv_layers = self._num_kv_cache_layers()
-        kv_heads = self._runner.kv_heads_per_layer
-        head_dims = self._runner.head_dim_per_layer
-        if kv_heads is not None and head_dims is not None:
-            return sum(kv_heads[i] * head_dims[i] for i in range(num_kv_layers))
-        return num_kv_layers * self._runner.num_kv_heads * self._runner.head_dim
-
-    def _num_kv_cache_layers(self) -> int:
-        if self._runner.is_hybrid:
-            return self._hybrid_plan().layers.num_attention
-        return self._runner.num_kv_cache_layers
-
     def _use_turboquant(self, config: MetalConfig) -> bool:
         # Hybrid models with standard attention compress their SDPA layers too,
         # so every sizing path must agree with the runtime layout. Hybrid MLA
         # is excluded here and rejected when its backend is built.
         return bool(config.turboquant and not self._runner.is_mla)
-
-    def _kv_factor(self) -> int:
-        return 1 if self._runner.is_mla else 2
 
     def _cache_layer_mapping(self) -> tuple[int, dict[int, int] | None]:
         if self._runner._yoco_cache_mapping is None:
@@ -1065,80 +901,7 @@ class WorkerCachePlanner:
 
     def __init__(self, worker: MetalWorker) -> None:
         self._worker = worker
-
-    def setup_paged_attention(self, *, overhead: int) -> None:
-        """Allocate paged KV cache and patch the loaded model."""
-        self._worker.model_runner.validate_paged_attention_support()
-        plan = self._paged_attention_plan(overhead=overhead)
-        self._validate_paged_attention_plan(plan, require_min_blocks=True)
-        num_blocks = plan.num_blocks
-        override = self._worker.vllm_config.cache_config.num_gpu_blocks_override
-        if override is not None:
-            if override <= 0:
-                raise ValueError("--num-gpu-blocks-override must be positive")
-            if override > num_blocks:
-                raise ValueError(
-                    f"--num-gpu-blocks-override={override} exceeds the planned "
-                    f"Metal cache capacity of {num_blocks} blocks. "
-                    "Lower or remove the override."
-                )
-            num_blocks = override
-        logger.info(
-            "Paged attention memory breakdown: "
-            "%s, per_block_bytes=%d, "
-            "num_blocks=%d, max_tokens_cached=%d",
-            plan.format_breakdown(),
-            plan.per_block_bytes,
-            num_blocks,
-            num_blocks * plan.block_size,
-        )
-
-        backend = self._worker.model_runner.build_paged_attention_runtime(
-            block_size=plan.block_size
-        )
-        # Only draft-model speculation still sizes its pool here
-        # (``ModelCachePolicy._uses_upstream_storage``), so only the SDPA and
-        # MLA target runtimes, which own ``initialize``, reach this path.
-        if not isinstance(
-            backend, (SDPAPagedAttentionRuntime, MLAPagedAttentionRuntime)
-        ):
-            raise RuntimeError(
-                "Paged attention: the capacity path initializes only the SDPA "
-                f"and MLA runtimes; {type(backend).__name__} sizes its cache "
-                "from vLLM's KV cache config"
-            )
-        backend.initialize(num_blocks)
-        self._worker.model_runner.install_gemma4_mtp_kv_sharing(
-            backend,
-            block_size=plan.block_size,
-        )
-        n_patched = backend.patch_model(self._worker.model_runner.model)
-        self._worker.model_runner.install_drafter(
-            num_blocks=num_blocks,
-            block_size=plan.block_size,
-        )
-        config = get_config()
-
-        try_enable_gemma4_yoco_fast_prefill(
-            self._worker.model_runner.model,
-            self._worker.model_runner.model_args,
-            num_paged_layers=n_patched,
-        )
-        logger.info(
-            "Paged attention enabled: %d layers patched, "
-            "%d blocks allocated (block_size=%d, mla=%s, turboquant=%s, k_quant=%s)",
-            n_patched,
-            num_blocks,
-            plan.block_size,
-            self._worker.model_runner.is_mla,
-            config.turboquant,
-            config.k_quant if config.turboquant else "N/A",
-        )
-
-        self._worker.model_runner.install_paged_attention_runtime(
-            backend,
-            block_size=plan.block_size,
-        )
+        self.rss_plan: ResidencySetSizePlan | None = None
 
     def get_model_memory_usage(self) -> int:
         """Return current model memory usage in bytes."""
@@ -1153,33 +916,16 @@ class WorkerCachePlanner:
             logger.info("STT model: reporting nominal memory for scheduler")
             return STT_SCHED_AVAILABLE_BYTES
 
-        if mode == "paged_attention_capacity":
-            overhead = self._worker.model_runner.profile_run()
-            self.setup_paged_attention(overhead=overhead)
-            backend = self._worker.model_runner.paged_attention_runtime
-            if backend is None:
-                raise RuntimeError(
-                    "Paged attention backend not initialized for capacity reporting"
-                )
-            block_size_bytes = self._worker.get_cache_block_size_bytes()
-            available = backend.num_blocks() * block_size_bytes
-            logger.info(
-                "Paged attention: reporting MPS cache capacity "
-                "(%d blocks × %d bytes = %.2f GB)",
-                backend.num_blocks(),
-                block_size_bytes,
-                available / 1e9,
-            )
-            return available
-
         if mode == "paged_attention_layout_budget":
             overhead = self._worker.model_runner.profile_run()
             plan = self._paged_attention_plan(overhead=overhead)
             if self._worker.vllm_config.cache_config.num_gpu_blocks_override is None:
-                self._validate_paged_attention_plan(
-                    plan,
-                    require_min_blocks=False,
-                )
+                self._validate_paged_attention_plan(plan)
+            self.rss_plan = ResidencySetSizePlan(
+                metal_limit=plan.metal_limit,
+                model_memory=plan.model_memory,
+                overhead=plan.overhead,
+            )
             budget = plan.kv_budget
             logger.info(
                 "Upstream cache layout: reporting %.2f GB KV budget; "
@@ -1207,7 +953,6 @@ class WorkerCachePlanner:
 
     def _paged_attention_plan(self, *, overhead: int) -> _PagedAttentionPlan:
         """Build the memory plan without applying caller-specific validation."""
-        block_size = self._worker.vllm_config.cache_config.block_size
         explicit = getattr(
             self._worker.vllm_config.cache_config, "kv_cache_memory_bytes", None
         )
@@ -1216,7 +961,7 @@ class WorkerCachePlanner:
         fraction = (
             self._memory_fraction()
             if explicit is None
-            else self._worker.vllm_config.cache_config.gpu_memory_utilization
+            else self._worker.vllm_config.cache_config.resolved_gpu_memory_utilization
         )
         metal_limit = self._metal_limit_bytes()
         model_memory = self.get_model_memory_usage()
@@ -1238,12 +983,11 @@ class WorkerCachePlanner:
                     "memory budget before KV sizing.",
                     workspace / 2**20,
                 )
-        if get_config().moe_expert_cache_bytes:
-            # Experts stream in after profiling: the cache plus one layer of
-            # experts stacked for a forward.
-            expert_bytes = self._worker.model_runner.moe_expert_reserved_bytes
-            overhead += expert_bytes
-            future_reserved_bytes += expert_bytes
+        # The installed store reserves retained weights and the working set
+        # for one expert layer. A runner without a store reserves zero.
+        expert_bytes = self._worker.model_runner.moe_expert_reserved_bytes
+        overhead += expert_bytes
+        future_reserved_bytes += expert_bytes
         usable_metal = int(metal_limit * fraction)
         kv_budget = (
             explicit
@@ -1270,7 +1014,6 @@ class WorkerCachePlanner:
             )
         plan, room = self._probe_committed_pool(
             _PagedAttentionPlan(
-                block_size=block_size,
                 fraction=fraction,
                 metal_limit=metal_limit,
                 usable_metal=usable_metal,
@@ -1278,7 +1021,6 @@ class WorkerCachePlanner:
                 overhead=overhead,
                 per_block_bytes=per_block_bytes,
                 kv_budget=kv_budget,
-                num_blocks=max(0, kv_budget // per_block_bytes),
                 kv_offload_pool=kv_offload_pool,
                 kv_offload_pool_auto=self._auto_pool_extra() is not None,
                 explicit_kv_budget=explicit,
@@ -1295,7 +1037,6 @@ class WorkerCachePlanner:
                 plan = replace(
                     plan,
                     kv_budget=room - pool,
-                    num_blocks=(room - pool) // per_block_bytes,
                     kv_offload_pool=pool,
                 )
         return plan
@@ -1481,18 +1222,21 @@ class WorkerCachePlanner:
             return plan, None
 
         if plan.explicit_kv_budget is not None:
+            # The pool is held back above, so a smaller one makes room.
+            lower = "Lower that value"
+            if plan.user_sized_pool:
+                lower += " or --kv-offloading-size"
             raise ValueError(
                 "KV commit probe: the machine paged memory out while testing "
                 f"--kv-cache-memory-bytes={plan.explicit_kv_budget} "
                 f"({plan.explicit_kv_budget / 1e9:.2f}GB). Refusing to "
-                "silently shrink an explicit budget. Lower that value or free "
+                f"silently shrink an explicit budget. {lower}, or free "
                 f"memory before retrying. {probe.describe()}"
             )
 
         # Keep the unrounded fit as the budget: vLLM picks its own grouped
         # layout from the bytes it is handed, so rounding here to the dense
         # per-block estimate would throw away capacity the layout can use.
-        # ``num_blocks`` is the count-based path's allocation size.
         num_blocks = fit // plan.per_block_bytes
         logger.warning(
             "Paged attention: KV cache sized down from %.2f GB to %.2f GB "
@@ -1509,33 +1253,20 @@ class WorkerCachePlanner:
         # the pool alone fills it.
         room = probe.available_before - reserve_bytes - other_reserved_bytes
         return (
-            replace(
-                plan, kv_budget=fit, num_blocks=num_blocks, sized_down_by_probe=True
-            ),
+            replace(plan, kv_budget=fit, sized_down_by_probe=True),
             max(0, room),
         )
 
-    def _validate_paged_attention_plan(
-        self, plan: _PagedAttentionPlan, *, require_min_blocks: bool
-    ) -> None:
+    def _validate_paged_attention_plan(self, plan: _PagedAttentionPlan) -> None:
         if plan.kv_budget <= 0:
             raise ValueError(
                 "Paged attention: not enough Metal memory for KV cache. "
                 f"{plan.format_breakdown()}. {plan.format_mitigations()}"
             )
 
-        if require_min_blocks and plan.num_blocks < PAGED_ATTENTION_MIN_BLOCKS:
-            raise ValueError(
-                "Paged attention: computed num_blocks too low "
-                f"({plan.num_blocks} < minimum {PAGED_ATTENTION_MIN_BLOCKS}). "
-                f"{plan.format_breakdown()}, "
-                f"per_block_bytes={plan.per_block_bytes}. "
-                f"{plan.format_mitigations()}"
-            )
-
     def _memory_fraction(self) -> float:
         """Resolve the paged KV memory fraction from ``--gpu-memory-utilization``."""
-        fraction = self._worker.vllm_config.cache_config.gpu_memory_utilization
+        fraction = self._worker.vllm_config.cache_config.resolved_gpu_memory_utilization
         logger.info(
             "Paged attention: using --gpu-memory-utilization=%.2f",
             fraction,
