@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     VLLM_METAL_MM_PREFIX_PATH: str | None = None
     VLLM_METAL_MODELSCOPE_CACHE: str | None = None
     VLLM_METAL_GDN_LAZY_KERNELS: bool = True
+    VLLM_METAL_GGUF_FAST_QMV: bool = True
     VLLM_METAL_DECODE_PIPELINE: bool = True
     VLLM_METAL_COMPILED_MLP: bool = False
     VLLM_METAL_NATIVE_SAMPLING: bool = True
@@ -159,10 +160,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable lazy GDN kernels by default.
     # Set to "0" to force the eager conv / C++ recurrent fallback path.
     "VLLM_METAL_GDN_LAZY_KERNELS": _bool("VLLM_METAL_GDN_LAZY_KERNELS", True),
+    # Temporary kill switch for GGUF Q2_K/Q3_K/Q6_K SIMD kernels (default on,
+    # read on tensor load); set to "0" to restore the previous per-row kernels.
+    "VLLM_METAL_GGUF_FAST_QMV": _bool("VLLM_METAL_GGUF_FAST_QMV", True),
     # One-step-ahead decode pipelining (default on). Eligible pure-decode
-    # greedy steps defer the sampling sync one step so the next step's graph
-    # build and submit overlap the in-flight GPU forward. Set to "0" to
-    # force the fully synchronous per-step sample path.
+    # native samples (including seeded requests) defer the sync one step so the
+    # next graph build and submit overlap the in-flight GPU forward.
+    # Set to "0" to force synchronous sampling.
     "VLLM_METAL_DECODE_PIPELINE": _bool("VLLM_METAL_DECODE_PIPELINE", True),
     # Compiled stateless-MLP dispatch (opt-in): decode-shaped MLP/MoE
     # block calls run through an mx.compile trace, fusing the per-layer
@@ -170,11 +174,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # set to "1" to enable, the default keeps the eager per-op dispatch.
     "VLLM_METAL_COMPILED_MLP": _bool("VLLM_METAL_COMPILED_MLP", False),
     # MLX-native random sampling (default on); greedy behavior is unchanged.
-    # Seeded requests use a per-request seed-derived MLX key (sync path only).
+    # Seeded requests use per-request MLX keys in sync and deferred sampling.
     # Penalties, sample logprobs,
-    # allowed-token IDs, bad words, structured outputs, or any speculative
-    # decoding config keep random sampling on torch. Set to "0" as the kill
-    # switch to sample every non-greedy step with the torch sampler.
+    # allowed-token IDs, bad words, and structured outputs keep random
+    # sampling on torch. Speculative drafts still use greedy verification.
+    # Set to "0" to sample every non-greedy step with the torch sampler.
     "VLLM_METAL_NATIVE_SAMPLING": _bool("VLLM_METAL_NATIVE_SAMPLING", True),
     # Experimental MLA Metal decode kernel (RFC #360). Off by default —
     # the MLA wrapper uses the MLX SDPA per-request slow path unless

@@ -250,7 +250,7 @@ class TestPagedStateCache:
         )
 
     def test_identity_layout_still_drains_every_layer(self) -> None:
-        # mamba_cache_mode="none" never calls set_layer_layout: every layer is
+        # Without prefix caching nothing calls set_layer_layout: every layer is
         # its own pool and must still be drained.
         cache = _make_state_cache(num_layers=3, max_seqs=4)
         for layer_idx in range(3):
@@ -2239,6 +2239,34 @@ class TestNativeGDNRecurrent:
         np.testing.assert_array_equal(np.array(second), 1.5)
         expected = np.zeros((3, 1, 4, 32), dtype=np.float32)
         expected[2, ..., 0] = 1.5
+        np.testing.assert_array_equal(np.array(state), expected)
+
+    def test_pad_and_empty_requests_leave_state_untouched(self) -> None:
+        _require_metal()
+        ops = _get_native_ops_or_skip()
+        q = mx.array(([1.0] + [0.0] * 31) * 2).reshape(2, 1, 32)
+        initial_state = np.full((3, 1, 1, 32), 3, dtype=np.float32)
+
+        out, state = ops.gdn_linear_attention(
+            q,
+            q,
+            mx.full((2, 1, 1), 2, dtype=mx.float32),
+            mx.ones((2, 1)),
+            mx.full((2, 1), 0.5),
+            mx.array(initial_state),
+            mx.array([0, 1, 2, 2], dtype=mx.int32),
+            mx.array([1, -1, 2], dtype=mx.int32),
+            1,
+            1,
+            32,
+            1,
+        )
+        mx.eval(out, state)
+
+        # Only slot 1 advances: s <- (3 + 2) / 2 in the selected column.
+        np.testing.assert_array_equal(np.array(out[0]), 2.5)
+        expected = initial_state.copy()
+        expected[1, ..., 0] = 2.5
         np.testing.assert_array_equal(np.array(state), expected)
 
 

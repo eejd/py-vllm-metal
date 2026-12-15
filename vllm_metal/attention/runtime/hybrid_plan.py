@@ -76,10 +76,6 @@ class HybridLayerPlan:
     def num_state(self) -> int:
         return len(self.state_indices)
 
-    def layer_role(self, layer_idx: int) -> LayerRole:
-        """Return the role owning ``layer_idx``; consumers dispatch on it."""
-        return self.layer_roles[layer_idx]
-
     def is_state_layer(self, layer_idx: int) -> bool:
         """Return whether ``layer_idx`` is owned by the state runtime."""
         return self.layer_roles[layer_idx] == STATE_LAYER
@@ -138,7 +134,7 @@ class StateFamilySpec:
     wrapper_cls: type[PagedStateWrapper]
     is_state_module: Callable[[Any], bool]
     mamba_type: MambaAttentionBackendEnum
-    supported_cache_modes: tuple[str, ...]
+    supports_prefix_caching: bool
     layer_name: str
 
 
@@ -164,7 +160,6 @@ class HybridRuntimePlan:
         *,
         mamba_block_size: int,
         page_size_padded: int | None,
-        mamba_cache_mode: str,
     ) -> MambaSpec:
         """Build the scheduler-visible state spec for one state layer."""
         return MambaSpec(
@@ -173,5 +168,4 @@ class HybridRuntimePlan:
             block_size=mamba_block_size,
             page_size_padded=page_size_padded,
             mamba_type=self.family.mamba_type,
-            mamba_cache_mode=mamba_cache_mode,
         )

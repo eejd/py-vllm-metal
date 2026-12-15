@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 import mlx.core as mx
 from vllm.logger import init_logger
 
+from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
+
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
 
@@ -22,10 +24,14 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-BackboneMode = Literal["native", "text_sidecar", "text_only"]
+BackboneMode = Literal["native", "pooling_multimodal", "text_sidecar", "text_only"]
 """How a multimodal checkpoint is served.
 
-- ``native``: the mlx-vlm composite runs both towers (Qwen3-VL family).
+- ``native``: the mlx-vlm composite runs both towers for the families
+  ``build_multimodal_adapter`` has an adapter for; other checkpoints load the
+  same way with their media inputs refused.
+- ``pooling_multimodal``: an encoder pooling backend owns the checkpoint's
+  multimodal towers (EmbeddingGemma 2).
 - ``text_sidecar``: the mlx_lm text model serves text, a
   :class:`Gemma4VisionSidecar` serves images (Gemma 4).
 - ``text_only``: ``multimodal_config`` is cleared and images are refused.
@@ -51,7 +57,7 @@ def _probe_processor(model_config: Any) -> None:
     cached_processor_from_config(model_config)
 
 
-def _resolve_cached_snapshot(model_config: Any) -> Path | None:
+def _resolve_cached_snapshot(model_config: Any, hub: HubCache) -> Path | None:
     """Resolve a fully cached Hugging Face snapshot for a repo id, offline.
 
     Returns ``None`` on a cache miss, while offline, or when ``model_config.model``
@@ -60,21 +66,19 @@ def _resolve_cached_snapshot(model_config: Any) -> Path | None:
     a best-effort activation check for the sidecar.
     """
     try:
-        from huggingface_hub import snapshot_download
-
-        resolved = Path(
-            snapshot_download(
-                model_config.model,
-                revision=getattr(model_config, "revision", None),
-                local_files_only=True,
-            )
+        resolved = hub.snapshot(
+            model_config.model,
+            revision=getattr(model_config, "revision", None),
+            local_files_only=True,
         )
     except Exception:  # cache miss, offline, or not a repo id: fall back
         return None
     return resolved if resolved.is_dir() else None
 
 
-def _local_checkpoint_dir(model_config: Any) -> Path | None:
+def _local_checkpoint_dir(
+    model_config: Any, hub: HubCache = DEFAULT_HUB_CACHE
+) -> Path | None:
     from vllm_metal.utils import get_model_download_path
 
     path = Path(
@@ -84,7 +88,7 @@ def _local_checkpoint_dir(model_config: Any) -> Path | None:
     )
     if path.is_dir():
         return path
-    return _resolve_cached_snapshot(model_config)
+    return _resolve_cached_snapshot(model_config, hub)
 
 
 def _has_vision_weights(model_path: Path) -> bool:
@@ -93,7 +97,9 @@ def _has_vision_weights(model_path: Path) -> bool:
     return has_vision_weights(model_path)
 
 
-def _gemma4_text_only_reason(model_config: Any, speculative_config: Any) -> str | None:
+def _gemma4_text_only_reason(
+    model_config: Any, speculative_config: Any, hub: HubCache
+) -> str | None:
     """Why a Gemma 4 checkpoint must stay text-only, or ``None`` for the sidecar."""
     hf_config = getattr(model_config, "hf_config", None)
     if speculative_config is not None:
@@ -106,7 +112,7 @@ def _gemma4_text_only_reason(model_config: Any, speculative_config: Any) -> str 
     )
     if quant_method == "awq":
         return "vision needs a safetensors checkpoint (AWQ)"
-    checkpoint = _local_checkpoint_dir(model_config)
+    checkpoint = _local_checkpoint_dir(model_config, hub)
     if checkpoint is None:
         return (
             "vision needs a local checkpoint directory or a fully cached "
@@ -439,15 +445,38 @@ _LFM2_VL_ARCHITECTURES: frozenset[str] = frozenset({"Lfm2VlForConditionalGenerat
 # d1 checkpoints also declare ``lfm3_vl`` but add decision heads, so match the
 # generative architecture only.
 _LFM3_VL_ARCHITECTURES: frozenset[str] = frozenset({"Lfm3VlForConditionalGeneration"})
+# Families ``build_multimodal_adapter`` has a native adapter for.
+_NativeMultimodalFamily = Literal[
+    "qwen3_vl", "paddleocr_vl", "lfm3_audio", "lfm3_vl", "lfm2_vl"
+]
+_NATIVE_MM_RULES: dict[
+    _NativeMultimodalFamily,
+    tuple[frozenset[str], frozenset[str]],
+] = {
+    "qwen3_vl": (_QWEN3_VL_MODEL_TYPES, _QWEN3_VL_ARCHITECTURES),
+    "paddleocr_vl": (_PADDLEOCR_VL_MODEL_TYPES, _PADDLEOCR_VL_ARCHITECTURES),
+    "lfm3_audio": (
+        frozenset(),
+        frozenset({"Lfm3AudioForConditionalGeneration"}),
+    ),
+    "lfm3_vl": (frozenset(), _LFM3_VL_ARCHITECTURES),
+    "lfm2_vl": (_LFM2_VL_MODEL_TYPES, _LFM2_VL_ARCHITECTURES),
+}
 
 
 class DefaultModelAdapter(ModelAdapter):
     """Default adapter implementation for known model quirks."""
 
+    def __init__(self, hub: HubCache = DEFAULT_HUB_CACHE) -> None:
+        self._hub = hub
+
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
     ) -> Literal["mlx-lm", "mlx-vlm"]:
-        if is_multimodal or getattr(hf_config, "model_type", None) == "lfm3":
+        if is_multimodal or getattr(hf_config, "model_type", None) in (
+            "lfm3",
+            "inkling2_loop",
+        ):
             return "mlx-vlm"
         return "mlx-lm"
 
@@ -462,9 +491,8 @@ class DefaultModelAdapter(ModelAdapter):
         Gemma4: mlx_vlm forward currently produces garbled output; remove this
         override once mlx_vlm Gemma4 parity is fixed upstream.
 
-        Mistral 3 and Muse Glimmer: no multimodal adapter yet. The text backbone
-        clears ``multimodal_config``, so the frontend rejects image input
-        instead of the runner raising on it.
+        Mistral 3 and Muse Glimmer: no multimodal adapter yet. They serve text
+        on mlx_lm, the backbone ``tools/check_parity.py`` uses as its reference.
 
         Qwen3.5/Qwen3.6 conditional-generation wrappers: these configs are
         marked multimodal even when served text-only, and the FP8 family fails
@@ -486,6 +514,10 @@ class DefaultModelAdapter(ModelAdapter):
             return text_type in _MISTRAL3_TEXT_BACKBONE_TEXT_TYPES
 
         architectures_from_hf = tuple(hf_config.architectures or ())
+        # d3 decision checkpoints keep a vision tower the pooling runner cannot
+        # serve yet (#1296): score the text backbone instead.
+        if "D3ForSequenceClassification" in architectures_from_hf:
+            return True
         has_text_backbone_architecture = any(
             arch in _TEXT_BACKBONE_OVERRIDE_ARCHITECTURES
             for arch in architectures_from_hf
@@ -497,17 +529,23 @@ class DefaultModelAdapter(ModelAdapter):
             return True
 
         # MLX affine wrappers stay native only when their family has an adapter.
-        return self._has_mlx_quantized_weights(
-            hf_config
-        ) and not self._is_qwen3_vl_family(hf_config)
+        return (
+            self._has_mlx_quantized_weights(hf_config)
+            and self._native_multimodal_family(hf_config) is None
+        )
 
-    def _is_qwen3_vl_family(self, hf_config: Any) -> bool:
-        """Whether ``build_multimodal_adapter`` has a native adapter for this."""
+    def _native_multimodal_family(
+        self, hf_config: Any
+    ) -> _NativeMultimodalFamily | None:
+        """Return the family whose native adapter serves ``hf_config``, if any."""
         model_type = getattr(hf_config, "model_type", "")
         architectures = getattr(hf_config, "architectures", ()) or ()
-        return model_type in _QWEN3_VL_MODEL_TYPES or any(
-            arch in _QWEN3_VL_ARCHITECTURES for arch in architectures
-        )
+
+        for family, (model_types, arch_names) in _NATIVE_MM_RULES.items():
+            if model_type in model_types or arch_names.intersection(architectures):
+                return family
+
+        return None
 
     def _has_mlx_quantized_weights(self, hf_config: Any) -> bool:
         mlx_quantization_from_hf = getattr(hf_config, "quantization", None)
@@ -543,6 +581,11 @@ class DefaultModelAdapter(ModelAdapter):
         mode_env = self._multimodal_mode()
         if mode_env == "text-only":
             return "text_only"
+        if (
+            getattr(hf_config, "model_type", None) == "embedding_gemma2"
+            and model_config.runner_type == "pooling"
+        ):
+            return "pooling_multimodal"
         if mode_env == "multimodal-native":
             return "native"
         # A .gguf carries only the text model; mmproj weights ship as their own file.
@@ -554,6 +597,7 @@ class DefaultModelAdapter(ModelAdapter):
             )
 
         key = (
+            self._hub.cache_dir,
             str(getattr(model_config, "model", "")),
             getattr(model_config, "revision", None),
             bool(getattr(model_config, "trust_remote_code", False)),
@@ -569,7 +613,7 @@ class DefaultModelAdapter(ModelAdapter):
         if cached is not None:
             _backbone_mode_cache.move_to_end(key)
             return cached
-        reason = _gemma4_text_only_reason(model_config, speculative_config)
+        reason = _gemma4_text_only_reason(model_config, speculative_config, self._hub)
         mode: BackboneMode
         if reason is None:
             mode = "text_sidecar"
@@ -584,7 +628,7 @@ class DefaultModelAdapter(ModelAdapter):
         return mode
 
     def sidecar_checkpoint_dir(self, model_config: ModelConfig) -> Path | None:
-        return _local_checkpoint_dir(model_config)
+        return _local_checkpoint_dir(model_config, self._hub)
 
     def normalize_model_config(
         self, model_config: ModelConfig, *, speculative_config: Any | None = None
@@ -598,9 +642,11 @@ class DefaultModelAdapter(ModelAdapter):
         setup. When the mode is ``text_sidecar`` (Gemma 4), the config is
         kept but audio is turned off unless the checkpoint has an audio
         encoder, and video is turned off on prefix-LM checkpoints, so the
-        frontend rejects inputs the sidecar cannot serve. ``native`` leaves the
-        config untouched. :meth:`multimodal_backbone_mode` is the single
-        source of truth for which mode applies.
+        frontend rejects inputs the sidecar cannot serve. ``native`` keeps the
+        config but turns off every modality and ``--enable-mm-embeds`` when no
+        native adapter serves the checkpoint, so the frontend rejects inputs
+        the runner cannot serve. :meth:`multimodal_backbone_mode` is the
+        single source of truth for which mode applies.
         """
         if model_config.multimodal_config is None:
             return
@@ -629,6 +675,7 @@ class DefaultModelAdapter(ModelAdapter):
             keep_video = not getattr(model_config, "is_mm_prefix_lm", False)
             self._restrict_modalities(
                 model_config.multimodal_config,
+                keep_image=True,
                 keep_audio=keep_audio,
                 keep_video=keep_video,
             )
@@ -638,18 +685,68 @@ class DefaultModelAdapter(ModelAdapter):
                 keep_audio,
                 keep_video,
             )
+            return
+        if mode == "pooling_multimodal":
+            self._restrict_modalities(
+                model_config.multimodal_config,
+                keep_image=getattr(hf_config, "vision_config", None) is not None,
+                keep_audio=getattr(hf_config, "audio_config", None) is not None,
+                keep_video=getattr(hf_config, "vision_config", None) is not None,
+            )
+            if model_config.multimodal_config.enable_mm_embeds:
+                raise NotImplementedError(
+                    "Metal EmbeddingGemma 2 does not support precomputed "
+                    "multimodal embeddings."
+                )
+            return
+        if self._native_multimodal_family(hf_config) is None:
+            self._restrict_modalities(
+                model_config.multimodal_config,
+                keep_image=False,
+                keep_audio=False,
+                keep_video=False,
+            )
+            # vLLM lets embeddings past a 0 limit when --enable-mm-embeds is set.
+            if model_config.multimodal_config.enable_mm_embeds:
+                logger.warning(
+                    "Metal: multimodal embedding inputs are unsupported for this "
+                    "model; overriding --enable-mm-embeds with False"
+                )
+                model_config.multimodal_config.enable_mm_embeds = False
+            logger.warning(
+                "Metal: no native multimodal adapter for model_type=%s "
+                "(architectures=%s, multimodal_mode=%s); image, video and "
+                "audio inputs are refused",
+                getattr(hf_config, "model_type", "unknown"),
+                getattr(hf_config, "architectures", None),
+                self._multimodal_mode(),
+            )
 
     @staticmethod
     def _restrict_modalities(
-        multimodal_config: Any, *, keep_audio: bool, keep_video: bool
+        multimodal_config: Any,
+        *,
+        keep_image: bool,
+        keep_audio: bool,
+        keep_video: bool,
     ) -> None:
-        """Set the limits of modalities the sidecar cannot serve to 0 so the
+        """Set the limits of modalities Metal cannot serve to 0 so the
         frontend rejects them (idempotent)."""
-        from vllm.config.multimodal import AudioDummyOptions, VideoDummyOptions
+        from vllm.config.multimodal import (
+            AudioDummyOptions,
+            BaseDummyOptions,
+            ImageDummyOptions,
+            VideoDummyOptions,
+        )
 
         refused: list[tuple[str, type]] = []
+        if not keep_image:
+            refused.append(("image", ImageDummyOptions))
         if not keep_video:
             refused.append(("video", VideoDummyOptions))
+        if not (keep_image or keep_video):
+            # Kimi-K2.5 takes images and videos as one ``vision_chunk`` modality.
+            refused.append(("vision_chunk", BaseDummyOptions))
         if not keep_audio:
             refused.append(("audio", AudioDummyOptions))
         limits = multimodal_config.limit_per_prompt
@@ -657,7 +754,7 @@ class DefaultModelAdapter(ModelAdapter):
             current = limits.get(modality)
             if current is not None and int(getattr(current, "count", 0)) > 0:
                 logger.warning(
-                    "Metal: %s inputs are unsupported on the Gemma 4 sidecar path; "
+                    "Metal: %s inputs are unsupported for this model; "
                     "overriding --limit-mm-per-prompt %s=%s with 0",
                     modality,
                     modality,
@@ -911,6 +1008,10 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         if hasattr(text_model, "compute_logits"):
             return text_model.compute_logits(hidden_states)
 
+        if getattr(text_model, "model_type", None) == "inkling2_loop_text":
+            # Keep the upstream FP32 head, vocabulary truncation, and softcap.
+            return text_model._logits_from_norm(hidden_states)
+
         args = getattr(text_model, "args", None)
         tie_word_embeddings = bool(
             getattr(text_model, "tie_word_embeddings", False)
@@ -1010,12 +1111,8 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
                     ),
                 ),
             )
-        if hf_config is None:
-            return None
-
-        model_type = getattr(hf_config, "model_type", "")
-        architectures = getattr(hf_config, "architectures", ()) or ()
-        if self._is_qwen3_vl_family(hf_config):
+        family = self._native_multimodal_family(hf_config)
+        if family == "qwen3_vl":
             from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 
             return cast(
@@ -1023,9 +1120,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
                 Qwen3VLMultimodalAdapter.from_loaded_model(model, hf_config),
             )
 
-        if model_type in _PADDLEOCR_VL_MODEL_TYPES or any(
-            arch in _PADDLEOCR_VL_ARCHITECTURES for arch in architectures
-        ):
+        if family == "paddleocr_vl":
             from vllm_metal.multimodal.paddleocr_vl import (
                 PaddleOCRVLMultimodalAdapter,
             )
@@ -1035,7 +1130,15 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
                 PaddleOCRVLMultimodalAdapter.from_loaded_model(model),
             )
 
-        if any(arch in _LFM3_VL_ARCHITECTURES for arch in architectures):
+        if family == "lfm3_audio":
+            from vllm_metal.multimodal.lfm3_audio import Lfm3AudioMultimodalAdapter
+
+            return cast(
+                MultimodalRuntimeAdapter,
+                Lfm3AudioMultimodalAdapter.from_loaded_model(model),
+            )
+
+        if family == "lfm3_vl":
             from vllm_metal.multimodal.lfm3_vl import Lfm3VlMultimodalAdapter
 
             return cast(
@@ -1043,9 +1146,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
                 Lfm3VlMultimodalAdapter.from_loaded_model(model),
             )
 
-        if model_type in _LFM2_VL_MODEL_TYPES or any(
-            arch in _LFM2_VL_ARCHITECTURES for arch in architectures
-        ):
+        if family == "lfm2_vl":
             from vllm_metal.multimodal.lfm2_vl import Lfm2VlMultimodalAdapter
 
             return cast(
@@ -1210,16 +1311,23 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             return None
         # TODO: Contribute a per-layer attention-layout API to mlx-lm, then
         # read that metadata here instead of inferring it from KV cache classes.
-        from mlx_lm.models.cache import KVCache, RotatingKVCache
+        from mlx_lm.models import cache as lm_cache
+        from mlx_vlm.models import cache as vlm_cache
+
+        rotating_cache_types = (
+            lm_cache.RotatingKVCache,
+            vlm_cache.RotatingKVCache,
+        )
+        full_cache_types = (lm_cache.KVCache, vlm_cache.KVCache)
 
         caches = make_cache()
         if len(caches) != num_layers:
             return None
         windows: list[int] = []
         for cache in caches:
-            if isinstance(cache, RotatingKVCache) and cache.keep == 0:
+            if isinstance(cache, rotating_cache_types) and cache.keep == 0:
                 windows.append(int(cache.max_size))
-            elif isinstance(cache, KVCache):
+            elif isinstance(cache, full_cache_types):
                 windows.append(-1)
             else:
                 return None

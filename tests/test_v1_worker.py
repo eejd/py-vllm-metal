@@ -18,22 +18,25 @@ import vllm.v1.worker.worker_base as worker_base  # noqa: E402
 from vllm.config import AttentionConfig, CacheConfig, VllmConfig  # noqa: E402
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout  # noqa: E402
 from vllm.v1.core.kv_cache_planning import (  # noqa: E402
-    get_kv_cache_config_from_groups,
+    get_kv_cache_configs,
     get_kv_cache_groups,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager  # noqa: E402
 from vllm.v1.executor.abstract import UniProcExecutor  # noqa: E402
 from vllm.v1.kv_cache_interface import (  # noqa: E402
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheLayout,
-    SlidingWindowSpec,
+    KVCacheTensor,
 )
 
 from tests.stub_runner import make_cache_config, make_stub_runner  # noqa: E402
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT  # noqa: E402
-from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+from vllm_metal.attention.runtime.mla import MLAPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.config import MetalConfig
+from vllm_metal.hub import HubCache
 from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES  # noqa: E402
 from vllm_metal.utils import CommitProbe  # noqa: E402
 from vllm_metal.v1 import worker as worker_mod  # noqa: E402
@@ -41,6 +44,7 @@ from vllm_metal.v1.cache_policy import (  # noqa: E402
     KV_COMMIT_SAMPLE_BYTES,
     KV_COMMIT_SWAP_TOLERANCE_DIVISOR,
     KV_COMMIT_SWAP_TOLERANCE_FLOOR_BYTES,
+    ResidencySetSizePlan,
     WorkerCachePlanner,
     kv_pool_bytes_after_probe,
     kv_swap_tolerance_bytes,
@@ -59,15 +63,14 @@ class TestKVCacheLayoutRpcs:
     """The engine core resolves one KV layout from every worker's list."""
 
     _MIXED_ATTENTION_SPECS = (
-        FullAttentionSpec(
+        AttentionSpec(
             block_size=32, num_kv_heads=4, head_size=512, dtype=torch.bfloat16
         ),
-        SlidingWindowSpec(
+        AttentionSpec(
             block_size=16,
             num_kv_heads=16,
             head_size=256,
             dtype=torch.bfloat16,
-            sliding_window=1024,
         ),
     )
 
@@ -83,7 +86,10 @@ class TestKVCacheLayoutRpcs:
         layout = resolve_kv_cache_layout(
             vllm_config,
             [worker.get_supported_kv_cache_layouts()],
-            self._MIXED_ATTENTION_SPECS,
+            [
+                FullAttentionManager.layer_config(spec)
+                for spec in self._MIXED_ATTENTION_SPECS
+            ],
         )
 
         assert layout is KVCacheLayout.LBNHC
@@ -103,7 +109,10 @@ class TestKVCacheLayoutRpcs:
             resolve_kv_cache_layout(
                 VllmConfig(),
                 [worker.get_supported_kv_cache_layouts()],
-                self._MIXED_ATTENTION_SPECS,
+                [
+                    FullAttentionManager.layer_config(spec)
+                    for spec in self._MIXED_ATTENTION_SPECS
+                ],
             )
 
     def test_initialize_from_config_records_resolved_layout(self) -> None:
@@ -131,11 +140,7 @@ def _make_worker(model_runner: object) -> MetalWorker:
     worker = MetalWorker.__new__(MetalWorker)
     worker.model_runner = model_runner  # type: ignore[assignment]
     worker.metal_config = MetalConfig(mlx_device="gpu")
-    worker.cache_config = SimpleNamespace(
-        block_size=16,
-        gpu_memory_utilization=0.92,
-        num_gpu_blocks_override=None,
-    )
+    worker.cache_config = CacheConfig(block_size=16)
     worker.vllm_config = SimpleNamespace(
         cache_config=worker.cache_config, kv_transfer_config=None
     )
@@ -144,6 +149,30 @@ def _make_worker(model_runner: object) -> MetalWorker:
 
 class TestWorkerRunnerBoundaryDelegation:
     """Worker should honor model runner memory-reporting modes."""
+
+    @pytest.mark.parametrize("failure", [None, "forward", "synchronize"])
+    def test_forward_probe_waits_and_returns_errors(self, monkeypatch, failure):
+        events = []
+
+        def forward():
+            events.append("forward")
+            if failure == "forward":
+                raise RuntimeError("probe forward failed")
+
+        def synchronize():
+            events.append("synchronize")
+            if failure == "synchronize":
+                raise RuntimeError("probe synchronize failed")
+
+        worker = _make_worker(SimpleNamespace(probe_forward=forward))
+        monkeypatch.setattr(worker, "synchronize_device", synchronize)
+        result = worker.probe_forward()
+        assert events == (
+            ["forward"] if failure == "forward" else ["forward", "synchronize"]
+        )
+        assert (
+            result is None if failure is None else f"probe {failure} failed" in result
+        )
 
     def test_model_inspection_renders_mlx_module_tree(self) -> None:
         model = nn.Sequential(nn.Linear(4, 8), nn.RMSNorm(8))
@@ -164,6 +193,7 @@ class TestWorkerRunnerBoundaryDelegation:
         worker.model_config = SimpleNamespace(
             model="org/model", revision=revision, seed=0
         )
+        worker.vllm_config.load_config = SimpleNamespace(download_dir="/speech-cache")
         worker.vllm_config.model_config = worker.model_config
         worker.vllm_config.scheduler_config = SimpleNamespace()
         worker.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
@@ -182,7 +212,9 @@ class TestWorkerRunnerBoundaryDelegation:
 
         assert isinstance(worker.model_runner, STTModelRunner)
         resolve.assert_called_once_with("org/model", revision=revision)
-        detect.assert_called_once_with("org/model", revision=revision)
+        detect.assert_called_once_with(
+            "org/model", revision=revision, hub=HubCache("/speech-cache")
+        )
 
     def test_determine_available_memory_stt_nominal_mode(self) -> None:
         model_runner = SimpleNamespace(
@@ -194,41 +226,6 @@ class TestWorkerRunnerBoundaryDelegation:
 
         assert available == STT_SCHED_AVAILABLE_BYTES
         model_runner.scheduler_memory_reporting_mode.assert_called_once_with()
-
-    def test_determine_available_memory_paged_capacity_mode(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        num_blocks = 8
-        block_size_bytes = 16
-        measured_overhead = 200 * 1024 * 1024
-        model_runner = SimpleNamespace(
-            scheduler_memory_reporting_mode=MagicMock(
-                return_value="paged_attention_capacity"
-            ),
-            profile_run=MagicMock(return_value=measured_overhead),
-            paged_attention_runtime=None,
-        )
-        worker = _make_worker(model_runner)
-        worker.get_cache_block_size_bytes = MagicMock(return_value=block_size_bytes)
-
-        def _fake_setup(*, overhead: int) -> None:
-            model_runner.paged_attention_runtime = SimpleNamespace(
-                num_blocks=lambda: num_blocks
-            )
-
-        setup_paged_attention = MagicMock(side_effect=_fake_setup)
-        monkeypatch.setattr(
-            WorkerCachePlanner,
-            "setup_paged_attention",
-            setup_paged_attention,
-        )
-
-        available = MetalWorker.determine_available_memory(worker)
-
-        assert available == num_blocks * block_size_bytes
-        model_runner.profile_run.assert_called_once_with()
-        setup_paged_attention.assert_called_once_with(overhead=measured_overhead)
-        worker.get_cache_block_size_bytes.assert_called_once_with()
 
     def _make_layout_budget_worker(
         self,
@@ -243,6 +240,7 @@ class TestWorkerRunnerBoundaryDelegation:
             scheduler_memory_reporting_mode=MagicMock(
                 return_value="paged_attention_layout_budget"
             ),
+            moe_expert_reserved_bytes=0,
             profile_run=MagicMock(return_value=overhead),
         )
         worker = _make_worker(model_runner)
@@ -277,6 +275,12 @@ class TestWorkerRunnerBoundaryDelegation:
 
         assert available == expected
         worker.model_runner.profile_run.assert_called_once_with()
+        # Without a plan, initialize_from_config skips the working-set check.
+        assert worker.rss_plan == ResidencySetSizePlan(
+            metal_limit=10_000_000_000,
+            model_memory=2_000_000_000,
+            overhead=100_000_000,
+        )
 
     @pytest.mark.parametrize("explicit", [0, -1])
     def test_explicit_cache_bytes_must_be_positive(self, monkeypatch, explicit):
@@ -356,11 +360,14 @@ class TestSleepMode:
 
         assert calls == ["release"]
 
-    def test_unsupported_level_is_rejected_before_releasing(self) -> None:
+    def test_unsupported_level_is_rejected_and_wake_up_recovers(self) -> None:
+        # vLLM has already paused the scheduler when the worker refuses, so
+        # the error must point at wake_up() and wake_up() must not fail.
         worker, calls = self._worker()
 
-        with pytest.raises(NotImplementedError, match="level 1 only"):
+        with pytest.raises(NotImplementedError, match=r"level 1 only.*wake_up"):
             MetalWorker.sleep(worker, level=2)
+        MetalWorker.wake_up(worker, tags=None)
 
         assert calls == []
 
@@ -430,13 +437,23 @@ class TestSleepReleasesHostPool:
         runner.restore_kv_cache_memory()
         connector.restore_host_pool.assert_called_once_with()
 
-    def test_keeps_the_pool_if_the_kv_cache_cannot_be_freed(self, monkeypatch) -> None:
+    @pytest.mark.parametrize(
+        ("runtime_kind", "error_type"),
+        [("mock", NotImplementedError), ("mla", RuntimeError)],
+    )
+    def test_keeps_the_pool_if_the_kv_cache_cannot_be_freed(
+        self, monkeypatch, runtime_kind, error_type
+    ) -> None:
         connector = MagicMock(spec=MetalOffloadingConnector)
-        runtime = MagicMock()
-        runtime.release_kv_memory.side_effect = NotImplementedError
+        if runtime_kind == "mla":
+            # An unbound runtime cannot release storage.
+            runtime = MLAPagedAttentionRuntime()
+        else:
+            runtime = MagicMock()
+            runtime.release_kv_memory.side_effect = NotImplementedError
         runner = self._runner(monkeypatch, connector, runtime)
 
-        with pytest.raises(NotImplementedError):
+        with pytest.raises(error_type):
             runner.release_kv_cache_memory()
         connector.release_host_pool.assert_not_called()
 
@@ -638,9 +655,11 @@ class TestPagedAttentionPlanDiagnostics:
 
     @pytest.mark.parametrize(
         ("explicit", "mitigation"),
+        # A too-small explicit --kv-cache-memory-bytes is caught by vLLM's own
+        # admission check against the reported budget; the metal-side plan
+        # validation guards the utilization-derived budget going negative.
         [
             (None, "increase --gpu-memory-utilization (currently 0.15)"),
-            (1, "Increase --kv-cache-memory-bytes"),
         ],
     )
     def test_small_budget_error_names_active_setting(
@@ -648,9 +667,9 @@ class TestPagedAttentionPlanDiagnostics:
     ) -> None:
         runner = SimpleNamespace(
             is_hybrid=False,
-            scheduler_memory_reporting_mode=lambda: "paged_attention_capacity",
+            moe_expert_reserved_bytes=0,
+            scheduler_memory_reporting_mode=lambda: "paged_attention_layout_budget",
             profile_run=lambda: 100_000_000,
-            validate_paged_attention_support=lambda: None,
         )
         planner = self._make_planner(runner, gpu_memory_utilization=0.15)
         planner._worker.cache_config.kv_cache_memory_bytes = explicit
@@ -671,9 +690,7 @@ class TestPagedAttentionPlanDiagnostics:
         assert mitigation in str(exc_info.value)
 
     def test_non_hybrid_oom_error_omits_gdn_reservation(self, monkeypatch) -> None:
-        runner = SimpleNamespace(
-            is_hybrid=False,
-        )
+        runner = SimpleNamespace(is_hybrid=False, moe_expert_reserved_bytes=0)
         planner = self._make_planner(runner, gpu_memory_utilization=0.1)
         monkeypatch.setattr(
             WorkerCachePlanner,
@@ -688,7 +705,7 @@ class TestPagedAttentionPlanDiagnostics:
 
         plan = planner._paged_attention_plan(overhead=100_000_000)
         with pytest.raises(ValueError) as exc_info:
-            planner._validate_paged_attention_plan(plan, require_min_blocks=True)
+            planner._validate_paged_attention_plan(plan)
 
         message = str(exc_info.value)
         assert "hybrid_gdn_state" not in message
@@ -697,25 +714,27 @@ class TestPagedAttentionPlanDiagnostics:
         assert "kv_budget=-1.10GB" in message
 
     @pytest.mark.parametrize(
-        "gpu_mem_util",
+        ("gpu_mem_util", "expected"),
         [
-            pytest.param(0.92, id="vllm_default"),
-            pytest.param(0.5, id="vllm_flag"),
+            pytest.param(None, 0.92, id="vllm_default"),
+            pytest.param(0.5, 0.5, id="vllm_flag"),
         ],
     )
     def test_memory_fraction_follows_gpu_memory_utilization(
-        self, gpu_mem_util: float
+        self, gpu_mem_util: float | None, expected: float
     ) -> None:
         worker = _make_worker(SimpleNamespace(is_hybrid=False))
         worker.cache_config.gpu_memory_utilization = gpu_mem_util
 
         fraction = WorkerCachePlanner(worker)._memory_fraction()
 
-        assert fraction == gpu_mem_util
+        assert fraction == expected
 
     @pytest.mark.parametrize(
         ("override", "expected_blocks"),
-        [(None, 64), (7, 7), (64, 64), (65, None), (0, None), (-1, None)],
+        # vLLM owns override semantics on the layout path: the configured
+        # count is used verbatim, decoupled from the profiled budget.
+        [(None, 64), (7, 7), (64, 64), (65, 65)],
     )
     @pytest.mark.parametrize("explicit", [False, True])
     def test_draft_pool_override_through_engine_initialization(
@@ -740,11 +759,12 @@ class TestPagedAttentionPlanDiagnostics:
         config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
         config.model_config.is_deepseek_v4 = False
         config.model_config.max_model_len = 64
+        config.model_config.original_max_model_len = 64
+        config.max_in_flight_tokens = 0
+        config.parallel_config = VllmConfig().parallel_config
         config.kv_transfer_config = None
-        # Ordinary draft-model speculation still uses count-based SDPA pools.
-        config.speculative_config = SimpleNamespace(
-            method="draft_model", uses_draft_model=lambda: True
-        )
+        # Draft-model KV binds into the target's shared storage.
+        config.speculative_config = SimpleNamespace(method="draft_model")
         runner._draft_dims = DraftDims(1, 1, 64)
         drafter = DraftModelProposer(
             model=SimpleNamespace(),
@@ -779,27 +799,28 @@ class TestPagedAttentionPlanDiagnostics:
         monkeypatch.setattr(
             WorkerCachePlanner, "get_model_memory_usage", lambda self: 0
         )
-        build_runtime = MagicMock(wraps=runner.build_paged_attention_runtime)
-        monkeypatch.setattr(runner, "build_paged_attention_runtime", build_runtime)
-
-        if expected_blocks is None:
-            with pytest.raises(ValueError, match="num-gpu-blocks-override"):
-                worker.determine_available_memory()
-            build_runtime.assert_not_called()
-            assert runner.paged_attention_runtime is None
-            assert not hasattr(drafter._model, "backend")
-            return
 
         available_memory = worker.determine_available_memory()
-        groups = get_kv_cache_groups(config, worker.get_kv_cache_spec())
-        kv_config = get_kv_cache_config_from_groups(config, groups, available_memory)
+        groups = get_kv_cache_groups(config, worker.get_kv_cache_layer_configs())
+        kv_config = get_kv_cache_configs(
+            config,
+            [worker.get_kv_cache_layer_configs()],
+            [available_memory],
+            groups,
+        )[0]
+        kv_config.kv_cache_layout = config.cache_config.kv_cache_layout
         worker.initialize_from_config(kv_config)
 
-        assert available_memory == expected_blocks * per_block_bytes
+        budget = 65 * per_block_bytes - 1 if explicit else 64 * per_block_bytes
+        assert available_memory == budget
         assert kv_config.num_blocks == expected_blocks
-        assert isinstance(runner.paged_attention_runtime, SDPAPagedAttentionRuntime)
-        assert runner.paged_attention_runtime.num_blocks() == expected_blocks
-        assert drafter._model.backend.num_blocks() == expected_blocks
+        runtime = runner.paged_attention_runtime
+        assert isinstance(runtime, SDPAPagedAttentionRuntime)
+        assert runtime.num_blocks() == expected_blocks
+        # The draft backend reads the same shared storage, not its own pool.
+        draft_backend = drafter._model.backend
+        assert draft_backend.num_blocks() == expected_blocks
+        assert draft_backend.storage is runtime.storage
         draft_group = kv_config.kv_cache_groups[drafter._scheduler_group_index]
         assert "draft_layers.0.self_attn" in draft_group.layer_names
 
@@ -810,33 +831,7 @@ class TestHybridPlanGuard:
         runner = make_stub_runner(is_hybrid=True)
 
         with pytest.raises(RuntimeError, match="no resolved hybrid_runtime_plan"):
-            runner.build_paged_attention_runtime(block_size=16)
-
-    def test_capacity_path_refuses_a_runtime_it_cannot_initialize(
-        self, monkeypatch
-    ) -> None:
-        # Hybrid models always take the layout-budget path; a hybrid runtime on
-        # the capacity path is a routing bug and must say so, not raise an
-        # AttributeError for the missing ``initialize``.
-        hybrid = HybridPagedAttentionRuntime.__new__(HybridPagedAttentionRuntime)
-        runner = SimpleNamespace(
-            validate_paged_attention_support=lambda: None,
-            build_paged_attention_runtime=lambda *, block_size: hybrid,
-        )
-        planner = WorkerCachePlanner(_make_worker(runner))
-        plan = SimpleNamespace(
-            block_size=16,
-            num_blocks=64,
-            per_block_bytes=1,
-            format_breakdown=lambda: "stub",
-        )
-        monkeypatch.setattr(planner, "_paged_attention_plan", lambda **_: plan)
-        monkeypatch.setattr(
-            planner, "_validate_paged_attention_plan", lambda *a, **k: None
-        )
-
-        with pytest.raises(RuntimeError, match="HybridPagedAttentionRuntime"):
-            planner.setup_paged_attention(overhead=0)
+            runner._cache_policy._build_hybrid_backend()
 
 
 class TestShutdownClosesConnectorStep:
@@ -972,7 +967,18 @@ class TestKVConnectorLifecycle:
                 vllm_config, KVConnectorRole.WORKER, kv_cache_config
             ),
         )
-        group = SimpleNamespace(kv_cache_spec=None, layer_names=["layer0"])
+        group = KVCacheGroup.from_layers(
+            {
+                "layer0": FullAttentionManager.layer_config(
+                    AttentionSpec(
+                        block_size=16,
+                        num_kv_heads=1,
+                        head_size=64,
+                        dtype=torch.float16,
+                    )
+                )
+            }
+        )
         kv_cache_config = SimpleNamespace(
             kv_cache_layout=None, kv_cache_groups=[group, group]
         )
@@ -1021,6 +1027,7 @@ class TestCommitProbeBudget:
         worker = _make_worker(
             SimpleNamespace(
                 is_hybrid=False,
+                moe_expert_reserved_bytes=0,
                 tq_prefill_workspace_bytes=turboquant_workspace,
             )
         )
@@ -1063,7 +1070,6 @@ class TestCommitProbeBudget:
         plan = self._plan(monkeypatch, free_bytes=8 << 30)
 
         assert plan.kv_budget == _PLANNED_KV_BUDGET
-        assert plan.num_blocks == 2_900
         assert "increase --gpu-memory-utilization" in plan.format_mitigations()
 
     def test_busy_machine_keeps_the_capacity_it_was_given(
@@ -1080,7 +1086,6 @@ class TestCommitProbeBudget:
         plan = self._plan(monkeypatch, free_bytes=2 << 30)
 
         assert plan.kv_budget == _PLANNED_KV_BUDGET
-        assert plan.num_blocks == 2_900
         assert "larger than this machine's free memory" in caplog.text
 
     def test_a_machine_that_pages_is_charged_to_capacity(
@@ -1099,8 +1104,6 @@ class TestCommitProbeBudget:
         # Free memory less the reserve, kept to the byte: vLLM picks its own
         # grouped layout from the budget it is handed.
         assert plan.kv_budget == (2 << 30) - _PROBE_RESERVE
-        # The count-based path still gets whole blocks of the dense estimate.
-        assert plan.num_blocks == 1_073
         assert plan.per_block_bytes == 1_000_000
         assert plan.fraction == 0.5
         assert "sized down" in caplog.text
@@ -1161,7 +1164,6 @@ class TestCommitProbeBudget:
         )
 
         assert plan.kv_budget == (2 << 30) - _PROBE_RESERVE
-        assert plan.num_blocks == 0
 
     def test_engine_workspace_is_carved_out_of_the_cap(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1194,7 +1196,9 @@ class TestCommitProbeBudget:
         assert plan.kv_budget == _PLANNED_KV_BUDGET
 
     def test_probe_can_be_switched_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        worker = _make_worker(SimpleNamespace(is_hybrid=False))
+        worker = _make_worker(
+            SimpleNamespace(is_hybrid=False, moe_expert_reserved_bytes=0)
+        )
         worker.cache_config.gpu_memory_utilization = 0.5
         worker.get_cache_block_size_bytes = MagicMock(return_value=1_000_000)
         planner = WorkerCachePlanner(worker)
@@ -1213,7 +1217,51 @@ class TestCommitProbeBudget:
         plan = planner._paged_attention_plan(overhead=100_000_000)
 
         assert plan.kv_budget == _PLANNED_KV_BUDGET
-        assert plan.num_blocks == 2_900
+
+
+_GB = 10**9
+
+
+class TestMlxRsSize:
+    """The KV cache and MLX residency sets share Metal's working set.
+
+    A command buffer needs both sets resident; past the working set it fails
+    with a Metal out-of-memory error instead of paging.
+    """
+
+    @staticmethod
+    def _worker(runner: object) -> MetalWorker:
+        worker = _make_worker(runner)
+        worker.rss_plan = ResidencySetSizePlan(
+            metal_limit=10 * _GB, model_memory=_GB, overhead=_GB
+        )
+        return worker
+
+    @staticmethod
+    def _kv_cache_config(size: int) -> SimpleNamespace:
+        tensor = KVCacheTensor(
+            size=size, layers=["a", "b"], layer_stride=size // 2, block_stride=1
+        )
+        return SimpleNamespace(kv_cache_layout=None, kv_cache_tensors=[tensor])
+
+    def test_mlx_gets_what_the_kv_cache_leaves(self, monkeypatch) -> None:
+        limits: list[int] = []
+        monkeypatch.setattr(worker_mod.mx, "set_wired_limit", limits.append)
+        worker = self._worker(SimpleNamespace(initialize_kv_cache=lambda _cfg: None))
+
+        MetalWorker.initialize_from_config(worker, self._kv_cache_config(8 * _GB))
+
+        assert limits == [2 * _GB]
+
+    def test_a_kv_cache_past_the_working_set_is_refused_before_allocating(
+        self,
+    ) -> None:
+        allocated: list[object] = []
+        worker = self._worker(SimpleNamespace(initialize_kv_cache=allocated.append))
+
+        with pytest.raises(ValueError, match=r"at most 8\.00GB"):
+            MetalWorker.initialize_from_config(worker, self._kv_cache_config(9 * _GB))
+        assert allocated == []
 
 
 class TestKvPoolBytesAfterProbe:
