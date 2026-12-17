@@ -1137,6 +1137,7 @@ class TestMetalPlatform:
                     tokenizer=None,
                     max_model_len=32768,
                     multimodal_config=None,
+                    enable_sleep_mode=False,
                     hf_config=SimpleNamespace(model_type="qwen3"),
                     is_hybrid=False,
                     quantization=None,
