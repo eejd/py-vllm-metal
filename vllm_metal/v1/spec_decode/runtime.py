@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS
+from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 
 if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
@@ -63,14 +63,6 @@ class PagedDecodeSegment:
             raise ValueError(
                 "num_query_tokens must include one bonus row after draft tokens"
             )
-
-    @property
-    def draft_verification_rows(self) -> tuple[int, ...]:
-        return tuple(range(self.start_row, self.start_row + len(self.draft_token_ids)))
-
-    @property
-    def bonus_row(self) -> int:
-        return self.start_row + len(self.draft_token_ids)
 
 
 class SpeculativeDecodeController:

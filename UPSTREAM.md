@@ -36,3 +36,11 @@ Packaging for MacPorts is not here (Python 3.14 metadata, system MLX build overr
 `local` now contains upstream `v0.35.0` by a merge commit (branch `update/2094-v0.35.0`; history kept, no force-push). Differences from pure `v0.35.0` are `topic/gloo-loopback` (re-cut publicly as `topic/gloo-loopback-0.35` in `eejd-macports/py-vllm-metal`, integrated in `macports/0.35`) and these docs only.
 
 - `topic/sampler-compile-failure`: **dropped, superseded on v0.35.0**. Upstream vllm-project/vllm-metal#1498 (`e1fc6bc`) removed `@torch.compile` from `batched_count_greater_than`, so the `BackendCompilerFailed`/`CppCompileError` failure the topic worked around cannot occur; `MetalSampler` and `tests/test_sampler_compile_fallback.py` are removed with the sampler stack they patched (upstream vendored it under `vllm_metal/v1/sampling/`). Equivalent regression: upstream `tests/test_sampling.py::test_gather_logprobs_runs_eagerly_without_torch_compile`.
+
+## Preview of upstream main: `v0.35.99-local01` (2026-12-17)
+
+On-demand exception to the release-tags-only rule (owner decision 2026-12-17): `v0.35.0` (2026-12-12) predates Qwen4 support. PR #1533 (`qwen4_moe` config patch + Qwen4 hybrid family) merged 2026-12-14, and Qwen4 `[2/2]` (#1585) landed after it.
+
+- Branch `local-main-2026-12`, tag `v0.35.99-local01`, from upstream `main` @ `1340078` (2026-12-15, contains PR #1533) plus the non-CI upstream commits through `a83db87`, with `topic/gloo-loopback` re-applied.
+- The CI-only workflow file added by `9c7b1b6` (`.github/workflows/benchmark.yml`) is omitted because the publishing token lacks `workflow` scope; the commit's other files (`tools/benchmark/serving_benchmark.py`, `tests/test_parity_tool.py`, `tools/check_parity.py`) are applied in a separate commit. No engine code differs from `a83db87`.
+- `99` encodes a main preview below a future `v0.36.0-local01`. Retire this tag at the 0.36.0 repin.
