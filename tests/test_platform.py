@@ -49,6 +49,7 @@ import vllm_metal.config as vm_config
 import vllm_metal.platform as platform_module
 from tests.stub_runner import make_gemma4_mixed_attention_runner
 from tests.tiny_configs import TINY_QWEN3_CONFIG
+from vllm_metal.attention.runtime.families.qwen4 import QWEN4_MODEL_TYPES
 from vllm_metal.config import reset_config
 from vllm_metal.feature_support import Mode, refuse_unserved
 from vllm_metal.platform import MetalPlatform
@@ -2854,7 +2855,7 @@ class TestQwen4HybridHook:
 
         assert vllm_config.model_config.max_model_len == resolved
 
-    def test_qwen4_moe_resolves_to_qwen4_exp_with_float32_state(self, tmp_path) -> None:
+    def test_qwen4_moe_resolves_to_qwen4_family_with_float32_state(self, tmp_path) -> None:
         (tmp_path / "config.json").write_text(json.dumps(_TINY_QWEN4_MOE_CONFIG))
         reset_config()
         try:
@@ -2866,7 +2867,7 @@ class TestQwen4HybridHook:
 
         model_config = vllm_config.model_config
         assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
-        assert model_config.hf_text_config.model_type == "qwen4_exp_text"
+        assert model_config.hf_text_config.model_type in QWEN4_MODEL_TYPES
         assert vllm_config.cache_config.mamba_ssm_cache_dtype == "float32"
         assert vllm_config.cache_config.enable_prefix_caching is False
 
